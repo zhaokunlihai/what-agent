@@ -1,0 +1,581 @@
+"""压测用大模块。"""
+class Demo0:
+    """Demo0 类。"""
+    def method_0_0(self, x):
+        return x + 0
+    def method_0_1(self, x):
+        return x + 1
+    def method_0_2(self, x):
+        return x + 2
+    def method_0_3(self, x):
+        return x + 3
+    def method_0_4(self, x):
+        return x + 4
+    def method_0_5(self, x):
+        return x + 5
+
+class Demo1:
+    """Demo1 类。"""
+    def method_1_0(self, x):
+        return x + 10
+    def method_1_1(self, x):
+        return x + 11
+    def method_1_2(self, x):
+        return x + 12
+    def method_1_3(self, x):
+        return x + 13
+    def method_1_4(self, x):
+        return x + 14
+    def method_1_5(self, x):
+        return x + 15
+
+class Demo2:
+    """Demo2 类。"""
+    def method_2_0(self, x):
+        return x + 20
+    def method_2_1(self, x):
+        return x + 21
+    def method_2_2(self, x):
+        return x + 22
+    def method_2_3(self, x):
+        return x + 23
+    def method_2_4(self, x):
+        return x + 24
+    def method_2_5(self, x):
+        return x + 25
+
+class Demo3:
+    """Demo3 类。"""
+    def method_3_0(self, x):
+        return x + 30
+    def method_3_1(self, x):
+        return x + 31
+    def method_3_2(self, x):
+        return x + 32
+    def method_3_3(self, x):
+        return x + 33
+    def method_3_4(self, x):
+        return x + 34
+    def method_3_5(self, x):
+        return x + 35
+
+class Demo4:
+    """Demo4 类。"""
+    def method_4_0(self, x):
+        return x + 40
+    def method_4_1(self, x):
+        return x + 41
+    def method_4_2(self, x):
+        return x + 42
+    def method_4_3(self, x):
+        return x + 43
+    def method_4_4(self, x):
+        return x + 44
+    def method_4_5(self, x):
+        return x + 45
+
+class Demo5:
+    """Demo5 类。"""
+    def method_5_0(self, x):
+        return x + 50
+    def method_5_1(self, x):
+        return x + 51
+    def method_5_2(self, x):
+        return x + 52
+    def method_5_3(self, x):
+        return x + 53
+    def method_5_4(self, x):
+        return x + 54
+    def method_5_5(self, x):
+        return x + 55
+
+class Demo6:
+    """Demo6 类。"""
+    def method_6_0(self, x):
+        return x + 60
+    def method_6_1(self, x):
+        return x + 61
+    def method_6_2(self, x):
+        return x + 62
+    def method_6_3(self, x):
+        return x + 63
+    def method_6_4(self, x):
+        return x + 64
+    def method_6_5(self, x):
+        return x + 65
+
+class Demo7:
+    """Demo7 类。"""
+    def method_7_0(self, x):
+        return x + 70
+    def method_7_1(self, x):
+        return x + 71
+    def method_7_2(self, x):
+        return x + 72
+    def method_7_3(self, x):
+        return x + 73
+    def method_7_4(self, x):
+        return x + 74
+    def method_7_5(self, x):
+        return x + 75
+
+def func_0(a, b):
+    return a * b + 0
+def func_1(a, b):
+    return a * b + 1
+def func_2(a, b):
+    return a * b + 2
+def func_3(a, b):
+    return a * b + 3
+def func_4(a, b):
+    return a * b + 4
+def func_5(a, b):
+    return a * b + 5
+def func_6(a, b):
+    return a * b + 6
+def func_7(a, b):
+    return a * b + 7
+def func_8(a, b):
+    return a * b + 8
+def func_9(a, b):
+    return a * b + 9
+# filler 0
+# filler 1
+# filler 2
+# filler 3
+# filler 4
+# filler 5
+# filler 6
+# filler 7
+# filler 8
+# filler 9
+# filler 10
+# filler 11
+# filler 12
+# filler 13
+# filler 14
+# filler 15
+# filler 16
+# filler 17
+# filler 18
+# filler 19
+# filler 20
+# filler 21
+# filler 22
+# filler 23
+# filler 24
+# filler 25
+# filler 26
+# filler 27
+# filler 28
+# filler 29
+# filler 30
+# filler 31
+# filler 32
+# filler 33
+# filler 34
+# filler 35
+# filler 36
+# filler 37
+# filler 38
+# filler 39
+# filler 40
+# filler 41
+# filler 42
+# filler 43
+# filler 44
+# filler 45
+# filler 46
+# filler 47
+# filler 48
+# filler 49
+# filler 50
+# filler 51
+# filler 52
+# filler 53
+# filler 54
+# filler 55
+# filler 56
+# filler 57
+# filler 58
+# filler 59
+# filler 60
+# filler 61
+# filler 62
+# filler 63
+# filler 64
+# filler 65
+# filler 66
+# filler 67
+# filler 68
+# filler 69
+# filler 70
+# filler 71
+# filler 72
+# filler 73
+# filler 74
+# filler 75
+# filler 76
+# filler 77
+# filler 78
+# filler 79
+# filler 80
+# filler 81
+# filler 82
+# filler 83
+# filler 84
+# filler 85
+# filler 86
+# filler 87
+# filler 88
+# filler 89
+# filler 90
+# filler 91
+# filler 92
+# filler 93
+# filler 94
+# filler 95
+# filler 96
+# filler 97
+# filler 98
+# filler 99
+# filler 100
+# filler 101
+# filler 102
+# filler 103
+# filler 104
+# filler 105
+# filler 106
+# filler 107
+# filler 108
+# filler 109
+# filler 110
+# filler 111
+# filler 112
+# filler 113
+# filler 114
+# filler 115
+# filler 116
+# filler 117
+# filler 118
+# filler 119
+# filler 120
+# filler 121
+# filler 122
+# filler 123
+# filler 124
+# filler 125
+# filler 126
+# filler 127
+# filler 128
+# filler 129
+# filler 130
+# filler 131
+# filler 132
+# filler 133
+# filler 134
+# filler 135
+# filler 136
+# filler 137
+# filler 138
+# filler 139
+# filler 140
+# filler 141
+# filler 142
+# filler 143
+# filler 144
+# filler 145
+# filler 146
+# filler 147
+# filler 148
+# filler 149
+# filler 150
+# filler 151
+# filler 152
+# filler 153
+# filler 154
+# filler 155
+# filler 156
+# filler 157
+# filler 158
+# filler 159
+# filler 160
+# filler 161
+# filler 162
+# filler 163
+# filler 164
+# filler 165
+# filler 166
+# filler 167
+# filler 168
+# filler 169
+# filler 170
+# filler 171
+# filler 172
+# filler 173
+# filler 174
+# filler 175
+# filler 176
+# filler 177
+# filler 178
+# filler 179
+# filler 180
+# filler 181
+# filler 182
+# filler 183
+# filler 184
+# filler 185
+# filler 186
+# filler 187
+# filler 188
+# filler 189
+# filler 190
+# filler 191
+# filler 192
+# filler 193
+# filler 194
+# filler 195
+# filler 196
+# filler 197
+# filler 198
+# filler 199
+# filler 200
+# filler 201
+# filler 202
+# filler 203
+# filler 204
+# filler 205
+# filler 206
+# filler 207
+# filler 208
+# filler 209
+# filler 210
+# filler 211
+# filler 212
+# filler 213
+# filler 214
+# filler 215
+# filler 216
+# filler 217
+# filler 218
+# filler 219
+# filler 220
+# filler 221
+# filler 222
+# filler 223
+# filler 224
+# filler 225
+# filler 226
+# filler 227
+# filler 228
+# filler 229
+# filler 230
+# filler 231
+# filler 232
+# filler 233
+# filler 234
+# filler 235
+# filler 236
+# filler 237
+# filler 238
+# filler 239
+# filler 240
+# filler 241
+# filler 242
+# filler 243
+# filler 244
+# filler 245
+# filler 246
+# filler 247
+# filler 248
+# filler 249
+# filler 250
+# filler 251
+# filler 252
+# filler 253
+# filler 254
+# filler 255
+# filler 256
+# filler 257
+# filler 258
+# filler 259
+# filler 260
+# filler 261
+# filler 262
+# filler 263
+# filler 264
+# filler 265
+# filler 266
+# filler 267
+# filler 268
+# filler 269
+# filler 270
+# filler 271
+# filler 272
+# filler 273
+# filler 274
+# filler 275
+# filler 276
+# filler 277
+# filler 278
+# filler 279
+# filler 280
+# filler 281
+# filler 282
+# filler 283
+# filler 284
+# filler 285
+# filler 286
+# filler 287
+# filler 288
+# filler 289
+# filler 290
+# filler 291
+# filler 292
+# filler 293
+# filler 294
+# filler 295
+# filler 296
+# filler 297
+# filler 298
+# filler 299
+# filler 300
+# filler 301
+# filler 302
+# filler 303
+# filler 304
+# filler 305
+# filler 306
+# filler 307
+# filler 308
+# filler 309
+# filler 310
+# filler 311
+# filler 312
+# filler 313
+# filler 314
+# filler 315
+# filler 316
+# filler 317
+# filler 318
+# filler 319
+# filler 320
+# filler 321
+# filler 322
+# filler 323
+# filler 324
+# filler 325
+# filler 326
+# filler 327
+# filler 328
+# filler 329
+# filler 330
+# filler 331
+# filler 332
+# filler 333
+# filler 334
+# filler 335
+# filler 336
+# filler 337
+# filler 338
+# filler 339
+# filler 340
+# filler 341
+# filler 342
+# filler 343
+# filler 344
+# filler 345
+# filler 346
+# filler 347
+# filler 348
+# filler 349
+# filler 350
+# filler 351
+# filler 352
+# filler 353
+# filler 354
+# filler 355
+# filler 356
+# filler 357
+# filler 358
+# filler 359
+# filler 360
+# filler 361
+# filler 362
+# filler 363
+# filler 364
+# filler 365
+# filler 366
+# filler 367
+# filler 368
+# filler 369
+# filler 370
+# filler 371
+# filler 372
+# filler 373
+# filler 374
+# filler 375
+# filler 376
+# filler 377
+# filler 378
+# filler 379
+# filler 380
+# filler 381
+# filler 382
+# filler 383
+# filler 384
+# filler 385
+# filler 386
+# filler 387
+# filler 388
+# filler 389
+# filler 390
+# filler 391
+# filler 392
+# filler 393
+# filler 394
+# filler 395
+# filler 396
+# filler 397
+# filler 398
+# filler 399
+# filler 400
+# filler 401
+# filler 402
+# filler 403
+# filler 404
+# filler 405
+# filler 406
+# filler 407
+# filler 408
+# filler 409
+# filler 410
+# filler 411
+# filler 412
+# filler 413
+# filler 414
+# filler 415
+# filler 416
+# filler 417
+# filler 418
+# filler 419
+# filler 420
+# filler 421
+# filler 422
+# filler 423
+# filler 424
+# filler 425
+# filler 426
+# filler 427
+# filler 428
+# filler 429
+# filler 430
+# filler 431
+# filler 432
+# filler 433
+# filler 434
+# filler 435
+# filler 436
+# filler 437
+# filler 438
+# filler 439

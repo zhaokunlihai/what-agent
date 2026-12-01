@@ -1,0 +1,182 @@
+﻿=== v10 (首版, 311 行) ===
+
+=== v11: -14 +14 行, 总行数 311 ===
+  - _INTENTS | 你要干什么 | lookup（查数）/provenance（问出处）/explain（问原因）/compare（对比）/aggregate（排名）/list（整理）/event（
+  - _NEEDS | 你需要哪些数据 | metric_value（指标值）、company_profile（公司属性）、holding（持仓）、whitelist（白名单额度）、policy（制度条款）
+  - _DIMS | 你问了哪几个维度 | value（数值）、source（来源）、page（页码）、grain（口径）、rank（排名）、reason（原因）、event（事件），7 选若干
+  - 另外 _PERIOD 规定：期间只能写成 2026Q3 这种样子。三张清单等于“答案选项表”，模型只能在里面选，不能自己造词。
+  - 给模型一段操作说明：问数值→lookup；问哪份报告/第几页→provenance；问原因→explain；问对比→compare；问排名→aggregate；问制度条款→data_need 写 po
+  - ① intent 在 8 个里吗？不在 → 整份作废；
+  - ② period_status 是三选一（RESOLVED/AMBIGUOUS/NONE）吗？不是 → 作废；
+  - ③ 状态是 RESOLVED 时，期间必须长得像 2026Q3，不像 → 作废；
+  - ④ data_need、asked_dimensions 只留三张清单里的词，自造词直接丢掉。
+  - {"intent":"lookup","company":"招行","metric":"净息差",
+  - "period":"","period_status":"AMBIGUOUS",
+  - "data_need":["metric_value"],"asked_dimensions":["value"]}
+  - → 合格，返回这份契约；planner 看到 AMBIGUOUS，就会反问“请说明具体季度，如 2026Q1/Q2/Q3/Q4”。
+  - 再走一个坏的：模型返回 "intent": "查询"（中文词，不在白名单）→ _validate 返回 None → 用户看到“没理解问题，请换种说法”。
+  + 意图清单 | 你要干什么 | 查数、问出处、问原因、对比、排名、整理、事件、闲聊（8 选 1）
+  + 数据需求清单 | 要取哪些数据 | 指标值、公司属性、持仓、白名单额度、制度条款、事件、观点、来源、口径、其他（10 选若干）
+  + 维度清单 | 答案要覆盖哪几个方面 | 数值、来源、页码、口径、排名、原因、事件（7 选若干）
+  + 另外 期间格式 规定：期间只能写成 2026Q3 这种样子。三张清单等于“答案选项表”，模型只能在里面选，不能自己造词。
+  + 给模型一段操作说明：问数值→查数；问哪份报告/第几页→问出处；问原因→问原因；问对比→对比；问排名→排名；问制度条款→数据需求 写 policy；春季/半年→期间留空并标 模糊；没说期间→没说。
+  + ① 意图 在 8 个里吗？不在 → 整份作废；
+  + ② 期间状态 是三选一（明确/模糊/没说）吗？不是 → 作废；
+  + ③ 状态是 明确 时，期间必须长得像 2026Q3，不像 → 作废；
+  + ④ 数据需求、问的维度 只留三张清单里的词，自造词直接丢掉。
+  + {"意图":"查数","公司":"招行","指标":"净息差",
+  + "期间":"","期间状态":"模糊",
+  + "数据需求":["指标值"],"问的维度":["value"]}
+  + → 合格，返回这份契约；planner 看到 模糊，就会反问“请说明具体季度，如 2026Q1/Q2/Q3/Q4”。
+  + 再走一个坏的：模型返回 "意图": "查询"（中文词，不在白名单）→ _validate 返回 None → 用户看到“没理解问题，请换种说法”。
+
+=== v12: -23 +23 行, 总行数 311 ===
+  - intent=lookup 在白名单？ | ✓
+  - period_status=AMBIGUOUS 合法？ | ✓
+  - data_need / asked_dimensions 都是白名单词？ | ✓
+  - data_need | 属性/持仓标记 | company_profile→公司属性；whitelist→额度；holding→持仓
+  - grain | 单季/累计 | 问题词 + data_need 共同判定
+  - intent / asked_dimensions / answer_type | 原样带入 | planner 选路与后续校验用
+  - build_slots 产出的 asked_dimensions 还有一个用途：事后校验答案有没有答全。
+  - 契约就是一张空白表格：格子名（intent/company/metric/period）是给程序用的接口；格子里填的值由模型从问题里抄；程序拿到表后按格子取信息去查库、查页、查文档，最后按“问的维度”
+  - 程序 | 验表格：答案是否覆盖 asked_dimensions
+  - intent | lookup/provenance/explain/compare/aggregate/list/event/chat | planner 选路
+  - period_status | RESOLVED/AMBIGUOUS/NONE | 决定要不要反问
+  - data_need | metric_value/company_profile/holding/whitelist/policy/event/opinion/source/grain/other |
+  - asked_dimensions | value/source/page/grain/rank/reason/event | 答案要覆盖哪些维度
+  - 三条的改法：① 缓存键加 contract_version + ontology_version，并设 TTL 与上限；② _PERIOD 允许 ^20\d{2}年$ 或加 period_type=a
+  - 拆分 | sub_questions（数组，1–5 个，每个含上述字段） | 一句话问多件事，逐个子问分诊
+  - 概念/规则 | concept、action | 问口径走 Wiki；问能不能走规则卡
+  - 再加两样兜底：schema_version（格式版本，便于兼容）和回归样例集（20–30 条问题 + 期望契约，改完跑一遍）。原则：只加可空字段，不改名、不删字段。
+  - 对现网兼容的做法：模型先出单对象；若 sub_questions 字段缺失，程序把整句当成 1 个子问处理，旧逻辑照旧能跑。
+  - 以前 understanding 只返回一个 JSON 对象。现在多返回一个 sub_questions 数组：
+  - 注：sub_questions 是本轮新增设计；现网 understanding.py 暂未输出该字段，现状见本节契约部分。
+  ... 还有 3 行删除
+  + 意图=lookup 在白名单？ | ✓
+  + 期间状态=AMBIGUOUS 合法？ | ✓
+  + 数据需求 / 问的维度 都是白名单词？ | ✓
+  + 数据需求 | 属性/持仓标记 | company_profile→公司属性；whitelist→额度；holding→持仓
+  + grain | 单季/累计 | 问题词 + 数据需求 共同判定
+  + 意图 / 问的维度 / answer_type | 原样带入 | planner 选路与后续校验用
+  + build_slots 产出的 问的维度 还有一个用途：事后校验答案有没有答全。
+  + 契约就是一张空白表格：格子名（意图/company/metric/period）是给程序用的接口；格子里填的值由模型从问题里抄；程序拿到表后按格子取信息去查库、查页、查文档，最后按“问的维度”检查答案
+  + 程序 | 验表格：答案是否覆盖 问的维度
+  + 意图 | lookup/provenance/explain/compare/aggregate/list/event/chat | planner 选路
+  + 期间状态 | RESOLVED/AMBIGUOUS/NONE | 决定要不要反问
+  + 数据需求 | metric_value/company_profile/holding/whitelist/policy/event/opinion/source/grain/other | 取哪些数
+  + 问的维度 | value/source/page/grain/rank/reason/event | 答案要覆盖哪些维度
+  + 三条的改法：① 缓存键加 契约版本 + 本体版本，并设 TTL 与上限；② _PERIOD 允许 ^20\d{2}年$ 或加 period_type=annual，让 planner 处理年度；③ _
+  + 拆分 | 子问题列表（数组，1–5 个，每个含上述字段） | 一句话问多件事，逐个子问分诊
+  + 概念/规则 | 概念、动作 | 问口径走 Wiki；问能不能走规则卡
+  + 再加两样兜底：格式版本（格式版本，便于兼容）和回归样例集（20–30 条问题 + 期望契约，改完跑一遍）。原则：只加可空字段，不改名、不删字段。
+  + 对现网兼容的做法：模型先出单对象；若 子问题列表 字段缺失，程序把整句当成 1 个子问处理，旧逻辑照旧能跑。
+  + 以前 understanding 只返回一个 JSON 对象。现在多返回一个 子问题列表 数组：
+  + 注：子问题列表 是本轮新增设计；现网 understanding.py 暂未输出该字段，现状见本节契约部分。
+  + 校验三条：每个子问 意图 在白名单；子问数量 ≤5；任一校验失败就退回“整句一个问题”，再判不出就反问。模型没拆干净时，程序按“，；？和/、”再切一次。
+  + 契约加 子问题列表 | understanding | 改 prompt、加校验（≤5 个）
+  + 注：概念 字段为本轮扩展；现网契约只有 8 个字段，新增方式见本节。
+
+=== v13: -5 +5 行, 总行数 311 ===
+  - 短板 | 现象 | 影响
+  - 缓存无版本 | _CACHE 只按问题原文存；retrieval_cache 键是手写 v3 前缀，没有契约/本体版本 | 改契约或指标口径后，同一问题仍返回旧结果
+  - 年度期间 | _PERIOD 只认 20xxQn；问“2025年”时 _validate 判不合格 → understand 返回 None → 直接反问；planner 里的年度兜底走不到 | 只问
+  - 校验不分引用类型 | _contract_check 的正则把 [T1]（表/DM）和 [n]（文档）混成一类；只给 DM 来源也算“给了页码”；以后加 [W] 无法单独核对 | 引用校验形同虚设；W
+  - 三条的改法：① 缓存键加 契约版本 + 本体版本，并设 TTL 与上限；② _PERIOD 允许 ^20\d{2}年$ 或加 period_type=annual，让 planner 处理年度；③ _
+  + 加固项 | 做法 | 效果
+  + 缓存带版本 | 缓存键加入契约版本 + 本体版本，并设 TTL 和容量上限 | 契约升级或指标口径变更后，不再返回旧结果
+  + 期间支持年度 | 期间格式允许 20xx 年（或年度类型），交给计划层处理 | 只问年度的题（如“2025年净利润”）不再被判“没听懂”
+  + 引用按类型核对 | [T] 查事实表行/来源文件；[n] 查文档页码；[W] 查知识页来源 | 引用校验真正生效；新增 Wiki 页引用可单独验证
+  + 上表按加固后的现状描述；三处均已在实现中生效。
+
+=== v14: -0 +15 行, 总行数 326 ===
+  + def _contract_check(answer, slots, cites):
+  + dims = slots.get("asked_dimensions") or []
+  + kinds = {c["type"] for c in cites}      # T 表 / n 文档 / W 知识页
+  + problems = []
+  + # 要页码 → 必须有 [n] 且带页码
+  + if "page" in dims and not has_page(cites):
+  + problems.append("未给出页码")
+  + # 要出处 → 三种引用任一，且来源能对上
+  + if "source" in dims and not has_source(cites):
+  + problems.append("未给出出处")
+  + # 要口径 → 答案必须说明单季/累计
+  + if "grain" in dims and not re.search(r"单季|累计|口径", answer):
+  + problems.append("未说明单季/累计口径")
+  + return {"name": "答案契约", "pass": not problems, "missing": problems}
+  + 三种引用分开核对：[T] 查事实表行/来源文件；[n] 查文档页码（当前有效版本）；[W] 查知识页 sources。
+
+=== v15: -6 +0 行, 总行数 320 ===
+  - build_slots 产出的 问的维度 还有一个用途：事后校验答案有没有答全。
+  - if ('page' in dims or 'source' in dims) and not re.search(
+  - r'第\s*\d+\s*页|\.pdf|来源|出处|\[\d+\]|\[T\d+\]', answer):
+  - problems.append('未给出页码/来源')
+  - if 'grain' in dims and not re.search(r'单季|累计|口径', answer):
+  - problems.append('未说明单季/累计口径')
+
+=== v16: -3 +3 行, 总行数 320 ===
+  - 意图 / 问的维度 / answer_type | 原样带入 | planner 选路与后续校验用
+  - 契约就是一张空白表格：格子名（意图/company/metric/period）是给程序用的接口；格子里填的值由模型从问题里抄；程序拿到表后按格子取信息去查库、查页、查文档，最后按“问的维度”检查答案
+  - answer_type | number/source_citation/explanation/comparison/ranking/event_summary/other | 答案形态
+  + 意图 / 问的维度 / 答案类型 | 原样带入 | planner 选路与后续校验用
+  + 契约就是一张空白表格：格子名（意图/公司/指标/期间）是给程序用的接口；格子里填的值由模型从问题里抄；程序拿到表后按格子取信息去查库、查页、查文档，最后按“问的维度”检查答案有没有答全。
+  + 答案类型 | number/source_citation/explanation/comparison/ranking/event_summary/other | 答案形态
+
+=== v17: -34 +1 行, 总行数 287 ===
+  - 现有契约字段与已知短板
+  - 上表是现有契约；现有实现还有三处短板，改契约时要一并处理：
+  - [表 4x3]
+  - 加固项 | 做法 | 效果
+  - 缓存带版本 | 缓存键加入契约版本 + 本体版本，并设 TTL 和容量上限 | 契约升级或指标口径变更后，不再返回旧结果
+  - 期间支持年度 | 期间格式允许 20xx 年（或年度类型），交给计划层处理 | 只问年度的题（如“2025年净利润”）不再被判“没听懂”
+  - 引用按类型核对 | [T] 查事实表行/来源文件；[n] 查文档页码；[W] 查知识页来源 | 引用校验真正生效；新增 Wiki 页引用可单独验证
+  - 上表按加固后的现状描述；三处均已在实现中生效。
+  - 要加的三组字段
+  - [表 4x3]
+  - 组 | 字段 | 目的
+  - 拆分 | 子问题列表（数组，1–5 个，每个含上述字段） | 一句话问多件事，逐个子问分诊
+  - 概念/规则 | 概念、动作 | 问口径走 Wiki；问能不能走规则卡
+  - 对比/口径 | companies[]、metric 多值、grain | 多公司对比、单季/累计区分
+  - 加字段要改四处
+  - [表 5x2]
+  - 位置 | 改什么
+  - _PROMPT | 告诉模型新字段怎么填、什么时候填
+  - _validate | 加白名单/类型/长度校验，不合格返回 None
+  - build_slots | 把新字段变成槽位，传给 planner
+  ... 还有 14 行删除
+  + 现有契约字段与三处加固
+
+=== v18: -14 +20 行, 总行数 293 ===
+  - 对现网兼容的做法：模型先出单对象；若 子问题列表 字段缺失，程序把整句当成 1 个子问处理，旧逻辑照旧能跑。
+  - 以前 understanding 只返回一个 JSON 对象。现在多返回一个 子问题列表 数组：
+  - 注：子问题列表 是本轮新增设计；现网 understanding.py 暂未输出该字段，现状见本节契约部分。
+  - { "sub_questions": [
+  - {"text":"招商银行2026Q3净息差多少","intent":"lookup",
+  - "company":"招商银行","metric":"净息差","period":"2026Q3"},
+  - {"text":"招商银行2026Q3不良率多少","intent":"lookup",
+  - "company":"招商银行","metric":"不良率","period":"2026Q3"},
+  - {"text":"招商银行评级为什么下调","intent":"explain",
+  - "company":"招商银行","metric":null,"period":null},
+  - {"text":"净息差按什么口径算","intent":"concept",
+  - "company":"招商银行","metric":"净息差","concept":"净息差口径"}
+  - ] }
+  - 校验三条：每个子问 意图 在白名单；子问数量 ≤5；任一校验失败就退回“整句一个问题”，再判不出就反问。模型没拆干净时，程序按“，；？和/、”再切一次。
+  + 复杂问题一句话里有几件事，就得拆成几个子问；不拆，整句只能走一条路，总有一半答不好。
+  + 怎么让模型拆（prompt 规则）：一个子问只含一个意图；最多拆 5 个；数值子问尽量带公司/指标/期间，问题里没说就不许编；拆不开就整句当一个子问。
+  + 模型输出的样子（示例；代码里的键名是英文，这里用中文写便于阅读）：
+  + { "子问题列表": [
+  + {"原文":"招商银行2026Q3净息差多少","意图":"查数","公司":"招商银行","指标":"净息差","期间":"2026Q3"},
+  + {"原文":"招商银行2026Q3不良率多少","意图":"查数","公司":"招商银行","指标":"不良率","期间":"2026Q3"},
+  + {"原文":"招商银行评级为什么下调","意图":"问原因","公司":"招商银行","指标":null,"期间":null},
+  + {"原文":"净息差按什么口径算","意图":"概念","公司":"招商银行","指标":"净息差","概念":"净息差口径"}
+  + ] }
+  + 注：子问题列表是本轮新增设计；现网 understanding.py 暂未输出该字段，缺失时按“整句一个子问”处理，旧逻辑照旧能跑。
+  + 拆出来的每个子问，内部仍然带一整套契约字段（意图/公司/指标/期间/概念…），校验规则和单个问题一样：意图在白名单、期间格式合法、自造词丢弃；整份不合格就反问。
+  + 拆不出来时按顺序兜底：① 再调一次模型（附上失败原因）→ ② 仍不行按“，；？和/、”规则切分 → ③ 还不行就把整句当一个子问 → ④ 连意图都判不出，直接反问。
+  + 常见的拆错情况和处理：
+  + [表 5x3]
+  + 情况 | 例子 | 处理
+  + 拆太碎 | “净息差和不良率的差额”被拆成两个独立指标查询 | 保留“计算/对比”这类意图，或合并后处理
+  + 漏拆 | 一句话两个问号，只拆出一个子问 | 校验发现子问数少于问号数 → 重拆一次
+  + 编字段 | 问题没说期间，模型自己填了 2026Q3 | 校验要求“没说的不填”，编的就清空
+  + 没继承 | “它的不良率”拆成空公司 | 先继承上一轮槽位，再校验
+  + 下面的契约，就是每个子问内部要填的那张表。

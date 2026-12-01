@@ -1,0 +1,34 @@
+﻿# 密钥与个人配置
+.env
+.env.*
+!.env.intranet.example
+python-path.txt
+mcp.json
+# 个人数据
+.sessions/
+output/
+audit.jsonl
+AGENTS.md
+AGENTS.archive.md
+# 本地环境
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+# 打包/临时
+*.zip
+*.log
+*.tmp
+stage/
+dist/
+# 个人/业务文档与素材（不进开源仓库）
+测试/
+demo/
+培训/
+素材/
+*.docx
+*.doc
+*.xlsx
+*.pptx
+*.pdf

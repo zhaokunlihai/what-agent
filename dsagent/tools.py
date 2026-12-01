@@ -1,0 +1,1801 @@
+"""工具集：读写文件、列目录、搜索、执行命令。
+
+所有工具都返回 **字符串**（直接回灌给模型），出错返回以 "错误：" 开头的字符串。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import Config
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+    ".idea", ".vscode", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "dist", "build", ".next", ".sessions", ".cache",
+}
+
+MAX_READ_CHARS = 60000
+MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+
+# 这些扩展名一看就不是文本，直接给友好提示（别让模型读出一堆乱码）
+BINARY_EXTS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".zip", ".7z", ".rar", ".gz", ".tar", ".bz2", ".xz",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff",
+    ".exe", ".dll", ".so", ".pyd", ".pyc", ".class", ".jar", ".whl",
+    ".mp3", ".mp4", ".avi", ".mov", ".wav",
+    ".parquet", ".feather", ".pkl", ".pickle", ".db", ".sqlite",
+}
+
+
+def _decode_text(raw: bytes) -> tuple[str, str]:
+    """文本解码：UTF-16/UTF-8 的 BOM → UTF-8 → GB18030(GBK) → 兜底替换。"""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except (UnicodeDecodeError, UnicodeError):
+            pass
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            return raw.decode(encoding), encoding
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8(部分字符乱码)"
+
+
+def _looks_binary(p: Path, raw: bytes) -> bool:
+    if p.suffix.lower() in BINARY_EXTS:
+        return True
+    head = raw[:8192]
+    if not head:
+        return False
+    # 记事本"Unicode"保存的 UTF-16 文本带 BOM，不能因为有 \x00 就当二进制
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return False
+    if b"\x00" in head:
+        return True
+    printable = sum(
+        1 for byte in head
+        if byte in (9, 10, 13) or 32 <= byte <= 126 or byte >= 128
+    )
+    return printable / len(head) < 0.75
+
+
+class ToolError(Exception):
+    """可预期的工具调用失败（会原样告诉模型，让它自己纠正）。"""
+
+
+class ToolContext:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.workspace = cfg.workspace
+        # 工具产出的、需要注入给多模态模型的图片（由主循环消费）
+        self.images_out: list[dict] = []
+        # 可用技能（由 Agent 在初始化时注入）
+        self.skills: dict = {}
+        # 任务清单（todo_write 维护；Agent 用它判断"还没干完不许结束"）
+        self.todos: list[dict[str, str]] = []
+
+    def resolve(self, raw: str) -> Path:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = self.workspace / p
+        p = p.resolve()
+        if not self.cfg.allow_outside:
+            try:
+                p.relative_to(self.workspace)
+            except ValueError:
+                raise ToolError(
+                    f"路径越界：{p} 不在工作目录 {self.workspace} 内。\n"
+                    "处理其他盘/目录的文件有两种方式：\n"
+                    "  1) 启动时加 --allow-outside（允许访问工作目录之外）\n"
+                    "  2) 用 -C <目录> 把工作目录切到文件所在位置（例如 -C D:\\）"
+                )
+        return p
+
+    def resolve_read(self, raw: str) -> Path:
+        """读操作专用：找不到时自动在工作区里找同名/相似文件，把候选告诉模型。"""
+        p = self.resolve(raw)
+        if p.exists():
+            return p
+
+        target = Path(str(raw)).name.lower()
+        workspace = self.workspace
+        same_name: list[Path] = []
+        all_names: dict[str, Path] = {}
+        for candidate in _walk_workspace_files(workspace):
+            name = candidate.name.lower()
+            all_names.setdefault(name, candidate)
+            if name == target:
+                same_name.append(candidate)
+        if len(same_name) == 1:
+            return same_name[0].resolve()
+
+        message = f"找不到文件：{raw}"
+        if same_name:
+            message += "\n同名文件（在不同目录）：\n" + "\n".join(
+                f"  - {self.rel(path)}" for path in same_name[:5]
+            )
+        else:
+            import difflib
+
+            pool = list(all_names.keys())
+            close = difflib.get_close_matches(target, pool, n=3, cutoff=0.55)
+            if close:
+                message += "\n你是不是要找：\n" + "\n".join(
+                    f"  - {self.rel(all_names[name])}" for name in close
+                )
+            # 同类文件兜底：同扩展名里最近修改的几个
+            suffix = Path(target).suffix
+            if suffix:
+                recent = sorted(
+                    (path for name, path in all_names.items() if name.endswith(suffix)),
+                    key=lambda path: path.stat().st_mtime if path.exists() else 0,
+                    reverse=True,
+                )[:3]
+                if recent:
+                    message += f"\n最近的 {suffix} 文件：\n" + "\n".join(
+                        f"  - {self.rel(path)}" for path in recent
+                    )
+        message += "\n请用上面的相对路径重新调用工具。"
+        raise ToolError(message)
+
+    def rel(self, p: Path) -> str:
+        try:
+            return str(p.relative_to(self.workspace))
+        except ValueError:
+            return str(p)
+
+
+def _walk_workspace_files(workspace: Path, limit: int = 3000):
+    """有上限地遍历工作区文件（模糊查找用，避免大目录扫太慢）。"""
+    count = 0
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            yield Path(root) / name
+            count += 1
+            if count >= limit:
+                return
+
+
+def _is_skipped(p: Path, base: Path) -> bool:
+    try:
+        parts = p.relative_to(base).parts
+    except ValueError:
+        parts = p.parts
+    return any(part in SKIP_DIRS for part in parts)
+
+
+TODO_STATUSES = ("pending", "in_progress", "completed")
+
+
+# ============================== 工具实现 ==============================
+
+def tool_todo_write(ctx: ToolContext, todos: list) -> str:
+    """更新任务清单（计划/进度）。全部 completed 才能结束回合。"""
+    if not isinstance(todos, list) or not todos:
+        raise ToolError(
+            'todos 必须是非空数组，每项形如 {"task": "要做的事", "status": "pending"}'
+        )
+    if len(todos) > 20:
+        raise ToolError("任务清单最多 20 项，请合并或拆分")
+    normalized: list[dict[str, str]] = []
+    for index, item in enumerate(todos, start=1):
+        if isinstance(item, str):
+            task, status = item.strip(), "pending"
+        elif isinstance(item, dict):
+            task = str(item.get("task") or item.get("title") or "").strip()
+            raw_status = str(item.get("status") or "pending").strip().lower()
+            status = {"done": "completed", "完成": "completed", "进行中": "in_progress"}.get(
+                raw_status, raw_status
+            )
+        else:
+            raise ToolError(f"第 {index} 项必须是字符串或对象，收到 {type(item).__name__}")
+        if not task:
+            raise ToolError(f"第 {index} 项缺少 task")
+        if status not in TODO_STATUSES:
+            raise ToolError(
+                f"第 {index} 项 status 不合法：{status!r}（只能是 pending / in_progress / completed）"
+            )
+        normalized.append({"task": task, "status": status})
+    ctx.todos = normalized
+
+    done = sum(1 for item in normalized if item["status"] == "completed")
+    pending = len(normalized) - done
+    marks = {"completed": "✓", "in_progress": "▸"}
+    lines = [f"# 任务清单（{done}/{len(normalized)} 完成）"]
+    for item in normalized:
+        lines.append(f"- {marks.get(item['status'], '○')} {item['task']}")
+    if pending:
+        lines.append(f"还有 {pending} 项未完成：继续执行，不要结束回合。")
+    else:
+        lines.append("全部完成。结束前请用工具验证关键结果，并在最终回答里给出证据。")
+    return "\n".join(lines)
+
+_CODE_OUTLINE_LIMIT = 80
+
+
+def _file_outline(name: str, lines: list[str]) -> list[str]:
+    """给大文件生成结构索引（Python: class/def；Markdown: 标题；CSV: 表头；其他: 前几行）。"""
+    suffix = Path(name).suffix.lower()
+    items: list[str] = []
+    if suffix in (".py", ".pyw"):
+        top_level = re.compile(r"^(?:class\s+\w+|async\s+def\s+\w+|def\s+\w+)")
+        method = re.compile(r"^(\s{4})(?:async\s+def\s+\w+|def\s+\w+)")
+        for index, line in enumerate(lines, start=1):
+            if top_level.match(line):
+                items.append(f"- L{index}: {line.strip()[:100]}")
+            elif method.match(line):
+                items.append(f"- L{index}:     {line.strip()[:90]}")
+            if len(items) >= _CODE_OUTLINE_LIMIT:
+                break
+    elif suffix in (".md", ".markdown", ".rst"):
+        for index, line in enumerate(lines, start=1):
+            if re.match(r"^#{1,3}\s+\S", line):
+                items.append(f"- L{index}: {line.strip()[:100]}")
+            if len(items) >= _CODE_OUTLINE_LIMIT:
+                break
+    elif suffix in (".csv", ".tsv"):
+        if lines:
+            items.append(f"- 表头：{lines[0].strip()[:200]}")
+            items.append(f"- 数据行数：约 {max(0, len(lines) - 1)}")
+    elif suffix == ".json":
+        for index, line in enumerate(lines[:5], start=1):
+            if line.strip():
+                items.append(f"- L{index}: {line.strip()[:100]}")
+    if not items:
+        for index, line in enumerate(lines, start=1):
+            if line.strip():
+                items.append(f"- L{index}: {line.strip()[:100]}")
+            if len(items) >= 5:
+                break
+    return items
+
+
+def _numbered_lines(chunk: list[str], start: int) -> list[str]:
+    width = len(str(start + len(chunk)))
+    return [f"{i:>{width}}| {line}" for i, line in enumerate(chunk, start=start)]
+
+
+def tool_read_file(ctx: ToolContext, path: str, offset: int = 0, limit: int = 0) -> str:
+    """读文本文件。大文件自动给：结构索引 + 第一段 + 下一段 offset（分段读，省 token）。"""
+    p = ctx.resolve_read(path)
+    if p.is_dir():
+        raise ToolError(f"这是一个目录，请用 list_files：{p}")
+    raw = p.read_bytes()
+    if _looks_binary(p, raw):
+        raise ToolError(
+            f"{p.name} 是二进制文件，read_file 只能读文本。"
+            "PDF / Word / Excel / 图片请用专用的解析工具，"
+            "或者让用户以图片方式提供（-i / @路径）。"
+        )
+    text, encoding = _decode_text(raw)
+    lines = text.splitlines()
+    if not lines:
+        return f"# {ctx.rel(p)}（空文件）"
+    total = len(lines)
+    enc_note = "" if encoding.startswith("utf-8") else f"，编码 {encoding}"
+    chunk_lines = max(20, min(int(ctx.cfg.read_chunk_lines or 300), 800))
+    large = total > int(ctx.cfg.read_large_lines or 500) or len(raw) > 200_000
+    explicit = int(offset or 0) > 0
+
+    if not explicit and large:
+        out = [
+            f"# {ctx.rel(p)}（大文件，共 {total} 行 / {len(raw):,} 字节{enc_note}）",
+            "大文件分段读：先给结构索引 + 第一段，要细节用 offset/limit 继续。",
+            "",
+            "## 结构索引",
+        ]
+        out.extend(_file_outline(p.name, lines) or ["- （未识别到明显结构）"])
+        first = min(chunk_lines, total)
+        out.append("")
+        out.append(f"## 第一段（第 1-{first} 行）")
+        out.extend(_numbered_lines(lines[:first], 1))
+        if first < total:
+            rel = json.dumps(ctx.rel(p), ensure_ascii=False)
+            out.append("")
+            out.append(f"下一段：read_file(path={rel}, offset={first + 1}, limit={chunk_lines})")
+        result = "\n".join(out)
+        if len(result) > MAX_READ_CHARS:
+            result = result[:MAX_READ_CHARS] + "\n...（输出已截断，用 offset/limit 继续读）"
+        return result
+
+    start = max(1, int(offset or 1))
+    if start > total:
+        return (
+            f"# {ctx.rel(p)} 共 {total} 行：起始行 {start} 超过文件末尾。"
+            "用 offset=1 从头读，或按上面的下一段提示继续。"
+        )
+    size = int(limit or 0) or (chunk_lines if large else 2000)
+    size = max(1, min(size, 2000))
+    chunk = lines[start - 1 : start - 1 + size]
+    out = [f"# {ctx.rel(p)}  共 {total} 行，显示 {start}-{start + len(chunk) - 1} 行{enc_note}"]
+    out.extend(_numbered_lines(chunk, start))
+    if start + len(chunk) - 1 < total:
+        rel = json.dumps(ctx.rel(p), ensure_ascii=False)
+        out.append(f"下一段：read_file(path={rel}, offset={start + len(chunk)}, limit={size})")
+    result = "\n".join(out)
+    if len(result) > MAX_READ_CHARS:
+        result = result[:MAX_READ_CHARS] + "\n...（输出已截断，用 offset/limit 继续读）"
+    return result
+
+
+def tool_write_file(ctx: ToolContext, path: str, content: str) -> str:
+    p = ctx.resolve(path)
+    existed = p.exists()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = content if isinstance(content, str) else str(content)
+    p.write_text(data, encoding="utf-8")
+    n_lines = data.count("\n") + (0 if data.endswith("\n") or not data else 1)
+    return f"{'覆盖' if existed else '新建'} {ctx.rel(p)}（{len(data)} 字符，{n_lines} 行）"
+
+
+def tool_append_file(ctx: ToolContext, path: str, content: str) -> str:
+    """在文件末尾追加内容（不存在则新建）。长文档分块写用。"""
+    p = ctx.resolve(path)
+    existed = p.exists()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = content if isinstance(content, str) else str(content)
+    old = p.read_text(encoding="utf-8", errors="replace") if existed else ""
+    prefix = "\n" if old and not old.endswith("\n") else ""
+    with p.open("a", encoding="utf-8") as handle:
+        handle.write(prefix + data)
+    new_text = old + prefix + data
+    n_lines = new_text.count("\n") + (0 if new_text.endswith("\n") or not new_text else 1)
+    return (
+        f"{'追加到' if existed else '新建'} {ctx.rel(p)}"
+        f"（新增 {len(data)} 字符，共 {len(new_text)} 字符 / {n_lines} 行）"
+    )
+
+
+def tool_edit_file(
+    ctx: ToolContext,
+    path: str,
+    old_string: str,
+    new_string: str,
+    replace_all: bool = False,
+) -> str:
+    p = ctx.resolve(path)
+    if not p.exists():
+        raise ToolError(f"文件不存在：{p}（新建文件请用 write_file）")
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if old_string == "":
+        raise ToolError("old_string 不能为空")
+    count = text.count(old_string)
+    if count == 0:
+        raise ToolError(
+            "old_string 在文件中没有找到。请先用 read_file 确认原文（注意缩进和空白必须完全一致）。"
+        )
+    if count > 1 and not replace_all:
+        raise ToolError(
+            f"old_string 在文件中出现了 {count} 次，无法确定改哪一处。"
+            "请提供更长的、唯一的上下文片段；或者传 replace_all=true 全部替换。"
+        )
+    new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    p.write_text(new_text, encoding="utf-8")
+    delta = len(new_text) - len(text)
+    return f"已修改 {ctx.rel(p)}，替换 {count if replace_all else 1} 处（字符数变化 {delta:+d}）"
+
+
+def tool_list_files(
+    ctx: ToolContext,
+    path: str = ".",
+    pattern: str = "**/*",
+    max_results: int = 200,
+) -> str:
+    base = ctx.resolve_read(path)
+    if base.is_file():
+        return f"[F] {base.stat().st_size:>10,} B  {ctx.rel(base)}"
+    if not base.exists():
+        raise ToolError(f"路径不存在：{base}")
+    max_results = max(1, min(int(max_results), 1000))
+    entries: list[str] = []
+    try:
+        iterator = base.glob(pattern)
+        for p in iterator:
+            if _is_skipped(p, base):
+                continue
+            if p.is_dir():
+                entries.append(f"[D] {'':>10}  {ctx.rel(p)}/")
+            else:
+                try:
+                    size = p.stat().st_size
+                except OSError:
+                    size = 0
+                entries.append(f"[F] {size:>10,} B  {ctx.rel(p)}")
+            if len(entries) >= max_results:
+                break
+    except OSError as e:
+        raise ToolError(f"遍历目录失败：{e}")
+    if not entries:
+        return f"目录 {ctx.rel(base)} 下没有匹配 {pattern!r} 的文件"
+    head = f"# {ctx.rel(base)}  匹配 {pattern!r}（最多显示 {max_results} 条）"
+    tail = "\n...（已截断）" if len(entries) >= max_results else ""
+    return head + "\n" + "\n".join(entries) + tail
+
+
+def tool_grep(
+    ctx: ToolContext,
+    pattern: str,
+    path: str = ".",
+    include: str = "*",
+    max_results: int = 80,
+    ignore_case: bool = False,
+) -> str:
+    base = ctx.resolve_read(path)
+    if not base.exists():
+        raise ToolError(f"路径不存在：{base}")
+    try:
+        flags = re.IGNORECASE if ignore_case else 0
+        rx = re.compile(pattern, flags)
+    except re.error as e:
+        raise ToolError(f"正则表达式无效：{e}")
+    max_results = max(1, min(int(max_results), 500))
+    files = [base] if base.is_file() else list(base.rglob(include))
+    hits: list[str] = []
+    scanned = 0
+    for f in files:
+        if not f.is_file() or _is_skipped(f, base if base.is_dir() else base.parent):
+            continue
+        try:
+            if f.stat().st_size > MAX_GREP_FILE_BYTES:
+                continue
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        scanned += 1
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if rx.search(line):
+                hits.append(f"{ctx.rel(f)}:{lineno}: {line.strip()[:300]}")
+                if len(hits) >= max_results:
+                    break
+        if len(hits) >= max_results:
+            break
+    if not hits:
+        return f"没有匹配（扫描 {scanned} 个文件，模式 {pattern!r}）"
+    tail = "\n...（结果已截断）" if len(hits) >= max_results else ""
+    return f"# 匹配 {len(hits)} 条（扫描 {scanned} 个文件）\n" + "\n".join(hits) + tail
+
+
+def tool_read_pdf(
+    ctx: ToolContext,
+    path: str,
+    pages: str = "all",
+    mode: str = "auto",
+    max_images: int = 4,
+) -> str:
+    """读 PDF：抽文本层；扫描件/图片页整页渲染成图片，注入给多模态模型直接看。"""
+    from .images import ImageError, encode_image
+    from .pdf import PdfError, extract_pdf
+
+    p = ctx.resolve_read(path)
+    if not p.is_file():
+        raise ToolError(f"文件不存在：{p}")
+    try:
+        result = extract_pdf(
+            p,
+            pages_spec=pages,
+            mode=mode,
+            max_images=max_images,
+            cache_dir=ctx.workspace / ".dsagent_images",
+        )
+    except PdfError as e:
+        raise ToolError(str(e))
+    except Exception as e:  # noqa: BLE001 - 加密/损坏等底层异常转成中文提示
+        text = str(e).lower()
+        if "encrypt" in text or "password" in text or "closed or encrypted" in text:
+            raise ToolError(
+                "这个 PDF 已加密/受密码保护，读不了。"
+                "请先用 PDF 工具解密，或另存为无密码版本后再读。"
+            ) from e
+        raise ToolError(f"解析 PDF 失败：{type(e).__name__}: {e}") from e
+
+    attached: list[str] = []
+    for img in result["images"]:
+        try:
+            encoded = encode_image(img, ctx.workspace)
+        except ImageError:
+            continue
+        encoded["source"] = f"PDF 第 {result['page_count']} 页渲染"
+        ctx.images_out.append(encoded)
+        attached.append(img.name)
+
+    header = (
+        f"# {ctx.rel(p)}  共 {result['page_count']} 页，本次读取第 "
+        + "、".join(str(x) for x in result["pages"])
+        + " 页"
+    )
+    if attached:
+        header += f"\n（已附上 {len(attached)} 张页面图片，你可以直接查看图片里的文字/表格/图表）"
+    if result.get("notes"):
+        header += "\n提示：" + "；".join(result["notes"])
+
+    body = result["text"]
+    if len(body) > MAX_READ_CHARS:
+        body = body[:MAX_READ_CHARS] + "\n...（文本已截断，可用 pages 参数分段读）"
+    return header + "\n\n" + body
+
+
+def tool_load_skill(ctx: ToolContext, name: str) -> str:
+    """加载技能的完整说明书。"""
+    from .skills import render_skill_for_model
+
+    skills = getattr(ctx, "skills", {}) or {}
+    if not skills:
+        raise ToolError("当前没有任何可用技能（skills/ 目录为空）")
+    key = str(name or "").strip()
+    skill = skills.get(key)
+    if skill is None:
+        # 允许大小写/下划线宽松匹配
+        for candidate in skills:
+            if candidate.lower().replace("-", "_") == key.lower().replace("-", "_"):
+                skill = skills[candidate]
+                break
+    if skill is None:
+        import difflib
+
+        close = difflib.get_close_matches(key, list(skills), n=3, cutoff=0.5)
+        hint = ("\n你是不是要找：" + "、".join(close)) if close else ""
+        raise ToolError(
+            f"没有名为 {key!r} 的技能。可用技能：{'、'.join(sorted(skills))}{hint}"
+        )
+    return render_skill_for_model(skill)
+
+
+def tool_list_skills(ctx: ToolContext) -> str:
+    skills = getattr(ctx, "skills", {}) or {}
+    if not skills:
+        return "当前没有可用技能。可以在 skills/<名字>/SKILL.md 添加。"
+    lines = [f"# 可用技能（{len(skills)} 个）", ""]
+    for skill in sorted(skills.values(), key=lambda s: s.name):
+        lines.append(f"- {skill.name}：{skill.title}")
+        if skill.when:
+            lines.append(f"    适用：{skill.when}")
+        lines.append(f"    文件：{skill.path}")
+    return "\n".join(lines)
+
+
+def tool_remember(ctx: ToolContext, note: str) -> str:
+    """把长期有效的约定写进 AGENTS.md，下次会话自动加载。"""
+    from .context import append_memory
+
+    text = " ".join(str(note or "").split())
+    if not text:
+        raise ToolError("note 不能为空")
+    if len(text) > 500:
+        text = text[:500]
+    return append_memory(ctx.cfg, text)
+
+
+def tool_find_files(
+    ctx: ToolContext,
+    pattern: str,
+    path: str = "",
+    max_depth: int = 4,
+    timeout: int = 15,
+    max_results: int = 20,
+) -> str:
+    """按文件名找文件：限深度、限时间、限结果数，避免全盘递归卡死。"""
+    root = ctx.resolve(path) if path else ctx.workspace
+    if root.is_file():
+        return f"[F] {ctx.rel(root)}"
+    if not root.exists():
+        raise ToolError(f"搜索起点不存在：{root}")
+
+    pattern_lower = str(pattern or "*").lower()
+    if "*" not in pattern_lower and "?" not in pattern_lower:
+        pattern_lower = f"*{pattern_lower}*"
+    max_depth = max(1, min(int(max_depth), 12))
+    timeout = max(2, min(int(timeout), 120))
+    max_results = max(1, min(int(max_results), 200))
+
+    base_parts = len(root.parts)
+    deadline = time.monotonic() + timeout
+    found: list[str] = []
+    scanned_dirs = 0
+    scanned_files = 0
+    truncated_time = False
+    truncated_depth = False
+
+    for current, dirs, files in os.walk(root):
+        if time.monotonic() > deadline:
+            truncated_time = True
+            break
+        depth = len(Path(current).parts) - base_parts
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".dsagent")]
+        if depth >= max_depth:
+            dirs[:] = []
+            if files:
+                truncated_depth = True
+        scanned_dirs += 1
+        for name in files:
+            scanned_files += 1
+            if fnmatch.fnmatch(name.lower(), pattern_lower):
+                candidate = Path(current) / name
+                try:
+                    size = candidate.stat().st_size
+                except OSError:
+                    size = 0
+                found.append(f"{ctx.rel(candidate)}  ({size:,} B)")
+                if len(found) >= max_results:
+                    break
+        if len(found) >= max_results:
+            break
+
+    head = (
+        f"# 在 {ctx.rel(root)} 下查找 {pattern!r}"
+        f"（深度≤{max_depth}，{timeout}s 预算）\n"
+        f"扫描 {scanned_dirs} 个目录 / {scanned_files} 个文件"
+    )
+    if not found:
+        tail = []
+        if truncated_time:
+            tail.append("⚠ 时间到了还没找到，说明这层目录太大")
+        if truncated_depth:
+            tail.append(f"⚠ 深度限制 {max_depth}，可能文件在更深的目录")
+        tail.append("建议：换更具体的关键词、缩小 path（比如某个盘的某个文件夹）、或把 max_depth 调大、或直接提供文件路径。")
+        return head + "\n未找到匹配文件。\n" + "\n".join(tail)
+
+    body = "\n".join(f"- {item}" for item in found)
+    notes: list[str] = []
+    if truncated_time:
+        notes.append("（时间预算用完，可能还有未找到的）")
+    if truncated_depth:
+        notes.append(f"（有目录超过深度 {max_depth} 未深入）")
+    if len(found) >= max_results:
+        notes.append(f"（结果已截断到 {max_results} 条）")
+    suffix = ("\n" + " ".join(notes)) if notes else ""
+    return head + f"\n共找到 {len(found)} 个：\n" + body + suffix
+
+
+def _office_limit() -> int:
+    return 40_000
+
+
+_CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+
+def _chart_xml_to_markdown(xml) -> str:
+    """把 OOXML 图表 XML（docx 内嵌图表）里的缓存数据转成 markdown 文本。"""
+    try:
+        from lxml import etree
+    except Exception:
+        return ""
+    try:
+        root = etree.fromstring(xml if isinstance(xml, bytes) else str(xml).encode("utf-8"))
+    except Exception:
+        return ""
+    ns = {"c": _CHART_NS}
+    series = root.findall(".//c:ser", ns)
+    if not series:
+        return ""
+
+    def cached_values(node) -> list[str]:
+        values = []
+        for point in node.findall(".//c:pt", ns):
+            value = point.find("./c:v", ns)
+            values.append((value.text if value is not None else "") or "")
+        return values
+
+    lines = [f"图表（{len(series)} 个系列）"]
+    categories: list[str] = []
+    try:
+        categories = cached_values(root.find(".//c:cat", ns))
+    except Exception:
+        categories = []
+    if categories:
+        lines.append("分类：" + " | ".join(categories[:30]))
+    for index, ser in enumerate(series[:6], start=1):
+        name = (ser.findtext(".//c:tx//c:v", default="", namespaces=ns) or "").strip()
+        values = cached_values(ser.find(".//c:val", ns))
+        lines.append(f"- 系列 {name or index}：{values[:30]}")
+    return "\n".join(lines)
+
+
+def _pptx_chart_markdown(chart, index: int = 1) -> str:
+    """python-pptx chart 对象 → markdown（类型/分类/系列数值）。"""
+    lines = [f"### 图表 {index}"]
+    try:
+        chart_type = str(getattr(chart, "chart_type", "") or "")
+        if chart_type:
+            lines.append(f"类型：{chart_type}")
+    except Exception:
+        pass
+    categories: list[str] = []
+    try:
+        categories = [str(item) for item in chart.plots[0].categories]
+    except Exception:
+        categories = []
+    if categories:
+        lines.append("分类：" + " | ".join(categories[:30]))
+    try:
+        for series in list(chart.series)[:6]:
+            name = getattr(series, "name", "") or ""
+            values = []
+            for value in list(series.values)[:30]:
+                if isinstance(value, float):
+                    value = round(value, 4)
+                values.append(value)
+            lines.append(f"- 系列 {name}：{values}")
+    except Exception:
+        pass
+    return "\n".join(lines)
+
+
+def _collect_pptx_charts(slides, start: int = 0, limit: int | None = None):
+    """收集 PPT 里的图表：(页码, chart 对象)。"""
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    found: list[tuple[int, object]] = []
+    indexes = range(start, start + limit) if limit is not None else range(len(slides))
+    for index in indexes:
+        slide = slides[index]
+
+        def walk(shapes) -> None:
+            for shape in shapes:
+                try:
+                    if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                        walk(shape.shapes)
+                        continue
+                except Exception:
+                    pass
+                if getattr(shape, "has_chart", False):
+                    try:
+                        found.append((index + 1, shape.chart))
+                    except Exception:
+                        pass
+
+        walk(slide.shapes)
+    return found
+
+
+def _docx_chart_markdowns(document) -> list[str]:
+    """读取 docx 包内所有图表 XML 的缓存数据。"""
+    results: list[str] = []
+    try:
+        parts = list(document.part.package.parts)
+    except Exception:
+        return results
+    for part in parts:
+        try:
+            content_type = str(getattr(part, "content_type", "") or "")
+            if "chart" not in content_type.lower():
+                continue
+            markdown = _chart_xml_to_markdown(getattr(part, "blob", b""))
+            if markdown:
+                results.append(markdown)
+        except Exception:
+            continue
+    return results
+
+
+def _xlsx_chart_summary(workbook) -> list[str]:
+    """列出 Excel 每个工作表的图表数量。"""
+    lines: list[str] = []
+    for sheet_name in workbook.sheetnames:
+        try:
+            charts = list(getattr(workbook[sheet_name], "_charts", []) or [])
+        except Exception:
+            charts = []
+        if charts:
+            lines.append(f"- 工作表 {sheet_name}：{len(charts)} 个图表")
+    return lines
+
+
+def _read_pptx(path: Path, max_slides: int, outline: bool = False, start_slide: int = 1,
+               charts_only: bool = False) -> str:
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    presentation = Presentation(str(path))
+    slides = presentation.slides
+    total = len(slides)
+    start = max(1, min(int(start_slide or 1), total)) if total else 1
+    limit = min(total - start + 1, max(1, max_slides))
+    last = start + limit - 1
+
+    if charts_only:
+        charts = _collect_pptx_charts(slides)
+        lines = [f"# {path.name}（PPT 图表数据，共 {len(charts)} 个图表）"]
+        if not charts:
+            lines.append("这份 PPT 里没有可读取的图表（可能只有图片/表格）。")
+        for index, (slide_no, chart) in enumerate(charts[:10], start=1):
+            lines.append(f"\n第 {slide_no} 页 · " + _pptx_chart_markdown(chart, index))
+        return "\n".join(lines)
+
+    if outline:
+        lines = [f"# {path.name}（PPT，共 {total} 页，大纲模式，第 {start}-{last} 页）"]
+        for index in range(start - 1, start - 1 + limit):
+            slide = slides[index]
+            texts: list[str] = []
+            images = 0
+            table_rows = 0
+            chart_count = 0
+
+            def walk(shapes) -> None:
+                nonlocal images, table_rows, chart_count
+                for shape in shapes:
+                    try:
+                        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                            walk(shape.shapes)
+                            continue
+                    except Exception:
+                        pass
+                    if getattr(shape, "has_text_frame", False):
+                        text = str(shape.text or "").strip()
+                        if text:
+                            texts.append(text)
+                    if getattr(shape, "has_table", False):
+                        try:
+                            table_rows += len(shape.table.rows)
+                        except Exception:
+                            pass
+                    if getattr(shape, "has_chart", False):
+                        chart_count += 1
+                    if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE:
+                        images += 1
+
+            walk(slide.shapes)
+            title = texts[0][:40].replace("\n", " ") if texts else "（无标题）"
+            chars = sum(len(text) for text in texts)
+            lines.append(
+                f"- 第 {index + 1} 页：{title}｜{chars} 字"
+                + (f"｜表格 {table_rows} 行" if table_rows else "")
+                + (f"｜图表 {chart_count} 个" if chart_count else "")
+                + (f"｜图片 {images} 张" if images else "")
+            )
+        lines.append("\n需要内容时用 mode='full' 读指定页（start_slide/max_slides 控制范围）。")
+        if last < total:
+            lines.append(f"下一段：mode='outline', start_slide={last + 1}, max_slides={max_slides}")
+        return "\n".join(lines)
+
+    lines = [f"# {path.name}（PPT，共 {total} 页，读取第 {start}-{last} 页）"]
+    for index in range(start - 1, start - 1 + limit):
+        slide = slides[index]
+        lines.append(f"\n--- 第 {index + 1} 页 ---")
+        texts: list[str] = []
+        tables: list[str] = []
+        charts: list[str] = []
+        images = 0
+
+        def collect(shapes) -> None:
+            nonlocal images
+            for shape in shapes:
+                try:
+                    if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                        collect(shape.shapes)
+                        continue
+                except Exception:
+                    pass
+                if getattr(shape, "has_text_frame", False):
+                    text = str(shape.text or "").strip()
+                    if text:
+                        texts.append(text)
+                if getattr(shape, "has_table", False):
+                    for row in shape.table.rows:
+                        cells = [str(cell.text or "").strip() for cell in row.cells]
+                        tables.append(" | ".join(cells))
+                if getattr(shape, "has_chart", False):
+                    try:
+                        charts.append(_pptx_chart_markdown(shape.chart, len(charts) + 1))
+                    except Exception:
+                        pass
+                if getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE:
+                    images += 1
+
+        collect(slide.shapes)
+        if texts:
+            lines.append("文字：\n" + "\n".join(texts))
+        if tables:
+            lines.append("表格：\n" + "\n".join(tables))
+        if charts:
+            lines.append("图表数据：\n" + "\n\n".join(charts))
+        if images:
+            lines.append(f"（本页有 {images} 张图片，此处只给文字；需要看图可以把该页导成图片）")
+        try:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                lines.append("备注：" + notes)
+        except Exception:
+            pass
+    content = "\n".join(lines)
+    if last < total:
+        content += f"\n… 还有 {total - last} 页未读（下一段：start_slide={last + 1}, max_slides={max_slides}）"
+    if len(content) > _office_limit():
+        content = content[:_office_limit()] + "\n…（内容过长已截断）"
+    return content
+
+
+def _read_docx(path: Path, outline: bool = False, charts_only: bool = False) -> str:
+    import docx
+
+    document = docx.Document(str(path))
+    paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
+    charts = _docx_chart_markdowns(document)
+
+    if charts_only:
+        lines = [f"# {path.name}（Word 图表数据，共 {len(charts)} 个图表）"]
+        if not charts:
+            lines.append("这份 Word 里没有可读取的图表（可能只有图片/表格）。")
+        for index, markdown in enumerate(charts[:10], start=1):
+            lines.append(f"\n### 图表 {index}\n{markdown}")
+        return "\n".join(lines)
+
+    if outline:
+        headings = [
+            p.text.strip()
+            for p in document.paragraphs
+            if p.text.strip() and (p.style.name or "").lower().startswith("heading")
+        ]
+        lines = [
+            f"# {path.name}（Word 文档，大纲模式）",
+            f"- 段落数：{len(paragraphs)}，表格数：{len(document.tables)}，标题数：{len(headings)}"
+            + (f"，图表数：{len(charts)}" if charts else ""),
+        ]
+        if headings:
+            lines.append("\n## 标题结构")
+            lines.extend(f"- {heading[:60]}" for heading in headings[:80])
+        if document.tables:
+            lines.append("\n## 表格")
+            for index, table in enumerate(document.tables, 1):
+                header = ""
+                try:
+                    header = " | ".join(cell.text.strip() for cell in table.rows[0].cells)[:80]
+                except Exception:
+                    pass
+                lines.append(f"- 表 {index}：{len(table.rows)} 行 × {len(table.columns)} 列｜表头：{header}")
+        lines.append("\n需要正文时用 mode='full' 读取。")
+        return "\n".join(lines)
+
+    lines = [f"# {path.name}（Word 文档）"]
+    if paragraphs:
+        lines.append("\n".join(paragraphs))
+    for index, table in enumerate(document.tables, 1):
+        lines.append(f"\n--- 表 {index} ---")
+        for row in table.rows:
+            lines.append(" | ".join(cell.text.strip() for cell in row.cells))
+    if charts:
+        lines.append("\n--- 图表数据 ---")
+        for index, markdown in enumerate(charts[:10], start=1):
+            lines.append(f"\n### 图表 {index}\n{markdown}")
+    content = "\n".join(lines)
+    if len(content) > _office_limit():
+        content = content[:_office_limit()] + "\n…（内容过长已截断）"
+    return content
+
+
+def _read_xlsx(path: Path, max_rows: int, outline: bool = False, start_row: int = 1,
+               charts_only: bool = False) -> str:
+    import openpyxl
+
+    if charts_only:
+        # 图表只在非 read_only 模式下加载
+        workbook = openpyxl.load_workbook(str(path), data_only=True)
+        chart_lines = _xlsx_chart_summary(workbook)
+        lines = [f"# {path.name}（Excel 图表清单）"]
+        lines.extend(chart_lines or ["这份 Excel 里没有可读取的图表。"])
+        workbook.close()
+        return "\n".join(lines)
+
+    workbook = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    chart_lines: list[str] = []
+    if outline:
+        try:
+            normal = openpyxl.load_workbook(str(path), data_only=True)
+            chart_lines = _xlsx_chart_summary(normal)
+            normal.close()
+        except Exception:
+            chart_lines = []
+
+    if outline:
+        lines = [f"# {path.name}（Excel，大纲模式）", f"- 工作表数：{len(workbook.sheetnames)}"]
+        for sheet_name in workbook.sheetnames:
+            sheet = workbook[sheet_name]
+            rows = sheet.max_row or 0
+            cols = sheet.max_column or 0
+            header = ""
+            try:
+                first = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True))
+                header = " | ".join("" if v is None else str(v) for v in first)[:100]
+            except Exception:
+                pass
+            lines.append(f"- 工作表 {sheet_name}：约 {rows} 行 × {cols} 列｜表头：{header}")
+        workbook.close()
+        if chart_lines:
+            lines.append("\n## 图表")
+            lines.extend(chart_lines)
+            lines.append("图表数据用 mode='charts' 读取。")
+        lines.append("\n需要数据时用 mode='full'（max_rows 控制行数）。")
+        return "\n".join(lines)
+
+    lines = [f"# {path.name}（Excel，工作表：{', '.join(workbook.sheetnames)}）"]
+    limit = max(1, max_rows)
+    start = max(1, int(start_row or 1))
+    last_read = start - 1
+    for sheet_name in workbook.sheetnames:
+        sheet = workbook[sheet_name]
+        lines.append(f"\n--- 工作表 {sheet_name}（从第 {start} 行起） ---")
+        rows = 0
+        for row_index, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+            if row_index < start:
+                continue
+            if rows >= limit:
+                lines.append(
+                    f"…（本表只读 {start}-{last_read} 行；下一段：start_row={last_read + 1}, max_rows={limit}）"
+                )
+                break
+            cells = ["" if value is None else str(value) for value in row]
+            if any(cell.strip() for cell in cells):
+                lines.append(" | ".join(cells))
+            rows += 1
+            last_read = row_index
+    workbook.close()
+    content = "\n".join(lines)
+    if len(content) > _office_limit():
+        content = content[:_office_limit()] + "\n…（内容过长已截断）"
+    return content
+
+
+def _find_soffice() -> str | None:
+    """找 LibreOffice（用于把 Office 页面渲染成图片；没有就退回数据表）。"""
+    import shutil
+
+    found = shutil.which("soffice") or shutil.which("soffice.exe")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/usr/bin/soffice",
+        "/opt/libreoffice/program/soffice",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def tool_read_office(
+    ctx: ToolContext,
+    path: str,
+    mode: str = "outline",
+    max_slides: int = 60,
+    max_rows: int = 300,
+    start_slide: int = 1,
+    start_row: int = 1,
+) -> str:
+    """读 Office 文件：默认大纲（省 token）；mode='full' 读全文；mode='charts' 只读图表数据。"""
+    p = ctx.resolve_read(path)
+    if not p.is_file():
+        raise ToolError(f"文件不存在：{p}")
+    mode = (mode or "outline").lower()
+    if mode not in ("outline", "full", "auto", "charts"):
+        raise ToolError(f"mode 只能是 outline / full / charts，收到 {mode!r}")
+    outline = mode == "outline"
+    charts_only = mode == "charts"
+    suffix = p.suffix.lower()
+    try:
+        if suffix in (".pptx", ".pptm"):
+            result = _read_pptx(p, max_slides, outline=outline, start_slide=start_slide,
+                                charts_only=charts_only)
+        elif suffix == ".docx":
+            result = _read_docx(p, outline=outline, charts_only=charts_only)
+        elif suffix in (".xlsx", ".xlsm"):
+            result = _read_xlsx(p, max_rows, outline=outline, start_row=start_row,
+                                charts_only=charts_only)
+        else:
+            result = ""
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError(f"解析 {p.name} 失败：{type(e).__name__}: {e}")
+    if suffix not in (".pptx", ".pptm", ".docx", ".xlsx", ".xlsm"):
+        if suffix == ".pdf":
+            raise ToolError("PDF 请用 read_pdf 工具")
+        if suffix in (".doc", ".xls", ".ppt"):
+            raise ToolError(f"不支持旧版格式 {suffix}，请先另存为 {suffix}x")
+        raise ToolError(f"read_office 只支持 .pptx / .docx / .xlsx，收到 {suffix or '无扩展名'}")
+    if charts_only:
+        result += "\n\n（图表已转成数据表，模型可直接读数值；若需要看图，可在装了 LibreOffice 的机器上渲染）"
+    return result
+
+
+def tool_read_archive(
+    ctx: ToolContext,
+    path: str,
+    action: str = "list",
+    member: str = "",
+    max_bytes: int = 200_000,
+) -> str:
+    """读压缩包：action='list' 列目录，action='read' 读单个文本文件。"""
+    from .archives import ArchiveError, format_listing, list_archive, read_member
+
+    p = ctx.resolve_read(path)
+    if not p.is_file():
+        raise ToolError(f"文件不存在：{p}")
+    action = (action or "list").lower()
+    try:
+        if action == "list":
+            return format_listing(p, list_archive(p))
+        if action == "read":
+            limit = max(1000, min(int(max_bytes), 1_000_000))
+            return read_member(p, member, max_bytes=limit)
+        raise ToolError("action 只能是 'list'（列目录）或 'read'（读文件）")
+    except ArchiveError as e:
+        raise ToolError(str(e)) from e
+
+
+def tool_run_shell(ctx: ToolContext, command: str, timeout: int = 120) -> str:
+    timeout = max(5, min(int(timeout), 1800))
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PYTHONUTF8", "1")
+    if os.name == "nt":
+        # Windows 下 PowerShell 默认按系统代码页输出，中文会变乱码。
+        # 先切 UTF-8 再执行用户命令，保证工具输出能被模型正确理解。
+        wrapped = (
+            "chcp 65001 > $null; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+            + command
+        )
+        argv = [
+            "powershell", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-Command", wrapped,
+        ]
+    else:
+        argv = ["bash", "-lc", command]
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(ctx.workspace),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"命令执行超过 {timeout} 秒被终止：{command}")
+    except FileNotFoundError as e:
+        raise ToolError(f"找不到 Shell：{e}")
+    out = proc.stdout or ""
+    if proc.stderr:
+        out += ("\n" if out else "") + "[stderr]\n" + proc.stderr
+    limit = ctx.cfg.max_tool_output
+    if len(out) > limit:
+        half = limit // 2
+        out = out[:half] + f"\n...（中间省略 {len(out) - limit} 字符）...\n" + out[-half:]
+    return f"exit code: {proc.returncode}\n{out}".rstrip()
+
+
+# ============================== 工具注册表 ==============================
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": (
+                "读取文本文件（带行号）。大文件（>500 行或 >200KB）不传 offset 时，"
+                "自动返回结构索引 + 第一段 + 下一段 offset，按提示分段读，不会一次灌满上下文。"
+                "Python 文件会列出 class/def 行号，Markdown 列出标题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
+                    "offset": {"type": "integer", "description": "起始行号，从 1 开始；0/不传=自动（大文件先给概览）"},
+                    "limit": {"type": "integer", "description": "最多读多少行；不传=自动（默认 300 行/段，上限 2000）"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "把内容写入文件（会创建父目录；同路径已存在则覆盖）。新建文件用这个。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
+                    "content": {"type": "string", "description": "要写入的完整内容"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_file",
+            "description": (
+                "在文件末尾追加内容（文件不存在会新建）。**长文档分块写时用**："
+                "首块 write_file，后续每块 append_file，避免一次输出太长被网络/网关中断。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
+                    "content": {"type": "string", "description": "要追加的内容（建议每块 ≤2000 字）"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "在文件里做精确字符串替换。old_string 必须在文件中唯一出现（除非 replace_all=true）。修改已有文件优先用它。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                    "old_string": {"type": "string", "description": "要被替换的原文（必须与文件内容完全一致，含缩进）"},
+                    "new_string": {"type": "string", "description": "替换成的新内容（可为空字符串表示删除）"},
+                    "replace_all": {"type": "boolean", "description": "是否替换所有出现，默认 false"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "列出目录下的文件（glob 模式），返回相对路径和大小。默认递归全部文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目录路径，默认当前目录"},
+                    "pattern": {"type": "string", "description": "glob 模式，默认 **/*；例如 *.py 或 src/**/*.md"},
+                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 200"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "在文件内容里做正则搜索，返回 文件:行号: 内容。适合找定义、找引用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "正则表达式"},
+                    "path": {"type": "string", "description": "搜索起点（目录或文件），默认当前目录"},
+                    "include": {"type": "string", "description": "文件名过滤 glob，默认 *；例如 *.py"},
+                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 80"},
+                    "ignore_case": {"type": "boolean", "description": "是否忽略大小写，默认 false"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_pdf",
+            "description": (
+                "读取 PDF 文件。会自动抽取文本层；对扫描件、截图、图表等图片型页面，"
+                "会把整页渲染成图片直接给你看（你能看到图里的文字、数字、表格和走势）。"
+                "适合读研报、基金经理观点、周报、扫描件。大 PDF 用 pages 参数分段读。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "PDF 文件路径（相对工作目录）"},
+                    "pages": {
+                        "type": "string",
+                        "description": "页码范围：all（默认）/ 1 / 1-3 / 1,3,5 / 2-4,7",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["outline", "auto", "text", "images"],
+                        "description": (
+                            "outline=只给每页字数/图片数/首行（省 token，大 PDF 先看结构）；"
+                            "auto=有文本抽文本、图片页渲染（默认）；text=只抽文本；images=每页都渲染成图片"
+                        ),
+                    },
+                    "max_images": {
+                        "type": "integer",
+                        "description": "最多渲染几张页面图片，默认 4，上限 12",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_files",
+            "description": (
+                "按文件名找文件（支持 * 通配）。有深度限制（默认 4 层）和时间预算（默认 15 秒），"
+                "避免全盘递归卡死。找 D 盘/大目录里的文件必须用它，不要用 run_shell 做递归搜索。"
+                "找不到时它会告诉你原因（太深/太大），此时应向用户要具体路径。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "文件名模式，如 *Hive*.pptx 或 第7章*"},
+                    "path": {"type": "string", "description": "搜索起点目录，默认当前工作目录；搜 D 盘就填 D:\\"},
+                    "max_depth": {"type": "integer", "description": "最大目录深度，默认 4，最大 12"},
+                    "timeout": {"type": "integer", "description": "时间预算（秒），默认 15，最大 120"},
+                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 20"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_office",
+            "description": (
+                "读 Office 文件：.pptx / .docx / .xlsx。默认 mode='outline' 只给结构"
+                "（页标题、标题层级、表头、行数），省 token；确认要看内容后再用 mode='full'。"
+                "PPT 按页标注；图片只计数。内容过长会截断。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（.pptx/.docx/.xlsx）"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["outline", "full", "charts"],
+                        "description": "outline=先看结构（默认）；full=读全文；charts=只读图表数据（PPT/Word/Excel 图表转数据表）",
+                    },
+                    "max_slides": {"type": "integer", "description": "PPT 最多读多少页，默认 60"},
+                    "max_rows": {"type": "integer", "description": "Excel 每个表最多读多少行，默认 300"},
+                    "start_slide": {"type": "integer", "description": "PPT 从第几页开始读（分段读用），默认 1"},
+                    "start_row": {"type": "integer", "description": "Excel 从第几行开始读（分段读用），默认 1"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": (
+                "更新任务清单（计划/进度）。复杂任务（3 步以上）先用它列清单；"
+                "每完成一项就更新状态；清单里还有未 completed 项时不要结束回合。"
+                "简单一问一答不用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "完整清单（覆盖式更新），每项 {task, status}",
+                        "items": {
+                            "type": ["object", "string"],
+                            "properties": {
+                                "task": {"type": "string", "description": "要做什么"},
+                                "status": {
+                                    "type": "string",
+                                    "description": "pending / in_progress / completed（写错会自动纠正或提示）",
+                                },
+                            },
+                            "required": ["task"],
+                        },
+                    }
+                },
+                "required": ["todos"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_archive",
+            "description": (
+                "读取压缩包（.zip/.tar/.tar.gz/.tgz）：action='list' 列内部文件（含大小），"
+                "action='read' 读其中单个文本文件，不用先解压。7z/rar 需先用系统工具解开。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "压缩包路径"},
+                    "action": {"type": "string", "enum": ["list", "read"], "description": "list=列目录（默认）；read=读文件"},
+                    "member": {"type": "string", "description": "action='read' 时要读的文件名（可用后缀匹配）"},
+                    "max_bytes": {"type": "integer", "description": "读文件的最大字节数，默认 200000"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "读取某个技能的完整说明书（步骤、字段、检查清单、红线）。"
+                "当任务匹配「可用技能」目录里的某一项时，必须先加载它再动手。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "技能名（见技能目录）"}
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_skills",
+            "description": "列出所有可用技能及其适用场景和文件路径。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": (
+                "把**长期有效**的约定写进 AGENTS.md（以后每次会话自动加载）。"
+                "适用：用户偏好（语言/风格/路径习惯）、项目规范、环境特殊点（比如'单位内网只能用 PowerShell 5.1'）、"
+                "踩过的坑。不要记一次性任务细节或临时状态。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note": {
+                        "type": "string",
+                        "description": "一句话写清楚要记住的约定（不超过 500 字）",
+                    }
+                },
+                "required": ["note"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_shell",
+            "description": "执行 Shell 命令并返回 stdout/stderr 和退出码。Windows 上是 PowerShell 语法。用于跑测试、查环境、构建等。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的命令"},
+                    "timeout": {"type": "integer", "description": "超时秒数，默认 120，最大 1800"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+TASK_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "task",
+        "description": (
+            "把一个自包含的子任务交给子 agent 执行。子 agent 有独立上下文和自己的工具，"
+            "会自己计划、调工具、验证，最后只把结论返回给你。"
+            "适合：调研搜索、独立的多步改造、可以拆开的子任务。"
+            "注意：子 agent 看不到我们现在的对话，prompt 必须自包含且写清验收标准；"
+            "一两步就能做完的小事不要用它。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "3-8 个字的任务标签，用于界面展示",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "给子 agent 的完整任务说明（自包含），包括背景、要做什么、做完怎么验证",
+                },
+            },
+            "required": ["prompt"],
+        },
+    },
+}
+
+# 需要用户确认的工具
+NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell"}
+
+_HANDLERS: dict[str, Callable[..., str]] = {
+    "read_file": tool_read_file,
+    "append_file": tool_append_file,
+    "read_pdf": tool_read_pdf,
+    "read_office": tool_read_office,
+    "find_files": tool_find_files,
+    "read_archive": tool_read_archive,
+    "todo_write": tool_todo_write,
+    "load_skill": tool_load_skill,
+    "list_skills": tool_list_skills,
+    "remember": tool_remember,
+    "write_file": tool_write_file,
+    "edit_file": tool_edit_file,
+    "list_files": tool_list_files,
+    "grep": tool_grep,
+    "run_shell": tool_run_shell,
+}
+
+VALID_TOOL_NAMES = frozenset(_HANDLERS)
+
+
+_TOOL_MARKERS = (
+    "</parameter>",
+    "<parameter",
+    "</tool_call>",
+    "<tool_call>",
+    "</function>",
+    "<function=",
+    "<|endoftext|>",
+    "<|im_end|>",
+)
+
+
+def _strip_tool_markers(text: str) -> str:
+    """去掉模型误输出的工具模板标签（Qwen 等模型偶尔会把 </parameter> 混进参数）。"""
+    for marker in _TOOL_MARKERS:
+        text = text.replace(marker, "")
+    return text
+
+
+def _escape_control_chars_in_strings(text: str) -> str:
+    """把 JSON 字符串内部的原始换行/制表符等控制字符转义（模型常见手误）。"""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    mapping = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    for ch in text:
+        if in_string:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == '"':
+                out.append(ch)
+                in_string = False
+                continue
+            if ord(ch) < 0x20:
+                out.append(mapping.get(ch, "\\u%04x" % ord(ch)))
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+    return "".join(out)
+
+
+def _clean_arguments_dict(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    return {
+        key: value
+        for key, value in data.items()
+        if isinstance(key, str) and key and "<" not in key and ">" not in key
+    }
+
+
+def repair_arguments(raw: str) -> dict[str, Any] | None:
+    """尽力修复模型输出的非法 JSON 参数；修不了返回 None。"""
+    if not raw or not raw.strip():
+        return {}
+    text = raw.strip()
+    if text.startswith("```"):
+        text = "\n".join(
+            line for line in text.splitlines() if not line.strip().startswith("```")
+        ).strip()
+
+    candidates: list[str] = [text]
+    stripped = _strip_tool_markers(text)
+    candidates.append(stripped)
+    candidates.append(_strip_tool_markers(_escape_control_chars_in_strings(stripped)))
+    quoted = stripped.replace("“", '"').replace("”", '"').replace("’", "'")
+    candidates.append(_escape_control_chars_in_strings(quoted))
+    candidates.append(re.sub(r",\s*([}\]])", r"\1", _escape_control_chars_in_strings(quoted)))
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        cleaned = _clean_arguments_dict(data)
+        if cleaned is not None:
+            return cleaned
+
+    # 单引号字典 / Python 字面量兜底
+    try:
+        import ast
+
+        data = ast.literal_eval(_escape_control_chars_in_strings(stripped))
+    except (ValueError, SyntaxError):
+        return None
+    return _clean_arguments_dict(data)
+
+
+def coerce_arguments(raw: str) -> tuple[str, str]:
+    """把模型给的 arguments 变成**一定合法**的 JSON 字符串。
+
+    返回 (规范化后的 JSON 文本, 错误信息)。错误信息为空表示解析成功（可能经过修复）。
+    用于：① 存入历史前规范化，避免下一次请求被服务端 400 拒绝；② 修复旧会话。
+    """
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return "{}", ""
+    try:
+        data = parse_arguments(raw)
+    except ToolError as exc:
+        return "{}", str(exc)
+    if not isinstance(data, dict):
+        return "{}", "工具参数必须是 JSON 对象"
+    return json.dumps(data, ensure_ascii=False), ""
+
+
+def parse_arguments(raw: str) -> dict[str, Any]:
+    """解析模型给的 arguments JSON 字符串（带修复：控制字符/模板标签/尾逗号）。"""
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        repaired = repair_arguments(raw)
+        if repaired is None:
+            raise ToolError(
+                "工具参数不是合法 JSON（自动修复失败）。"
+                f"错误：{e}。原文：{str(raw)[:300]}。"
+                '请输出严格 JSON 对象，字符串里的换行必须写成 \\n。'
+            ) from None
+        return repaired
+    if not isinstance(data, dict):
+        raise ToolError(f"工具参数必须是 JSON 对象，收到：{type(data).__name__}")
+    # 即使 JSON 合法，也清掉模型误加的模板标签键（如 "</parameter>"）
+    cleaned = _clean_arguments_dict(data)
+    return cleaned if cleaned is not None else data
+
+
+# 常见字段名误用 → 正确字段名（小模型经常写 file_path / filename / sql_query）
+_ARG_ALIASES: dict[str, dict[str, str]] = {
+    "read_file": {"file_path": "path", "filename": "path", "file": "path"},
+    "write_file": {"file_path": "path", "filename": "path", "file": "path"},
+    "append_file": {"file_path": "path", "filename": "path", "file": "path"},
+    "edit_file": {"file_path": "path", "filename": "path", "file": "path"},
+    "read_pdf": {"file_path": "path", "filename": "path", "file": "path"},
+    "read_office": {"file_path": "path", "filename": "path", "file": "path"},
+    "read_archive": {
+        "file_path": "path",
+        "filename": "path",
+        "file": "path",
+        "member_name": "member",
+    },
+    "find_files": {"file_pattern": "pattern", "keyword": "pattern", "dir": "path", "root": "path"},
+    "list_files": {"dir": "path", "root": "path", "folder": "path"},
+    "grep": {"keyword": "pattern", "search": "pattern", "dir": "path"},
+    "run_shell": {"cmd": "command", "command_line": "command", "shell": "command"},
+    "task": {"instruction": "prompt", "task": "prompt", "goal": "prompt"},
+}
+
+_NUMERIC_TYPES = {"integer", "number"}
+
+
+def _schema_index() -> dict[str, dict[str, Any]]:
+    """工具名 → parameters schema（延迟构建，避免定义顺序问题）。"""
+    index: dict[str, dict[str, Any]] = {}
+    for item in TOOL_SCHEMAS:
+        function = item.get("function") or {}
+        if function.get("name"):
+            index[function["name"]] = function.get("parameters") or {}
+    index[TASK_TOOL["function"]["name"]] = TASK_TOOL["function"].get("parameters") or {}
+    return index
+
+
+def normalize_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """按 schema 做轻量纠正：字段别名、字符串数字转数字、路径去首尾空白。"""
+    if not isinstance(arguments, dict):
+        return {}
+    schema = _schema_index().get(name) or {}
+    properties = schema.get("properties") or {}
+    normalized = dict(arguments)
+
+    for alias, canonical in (_ARG_ALIASES.get(name) or {}).items():
+        if alias in normalized and canonical not in normalized:
+            normalized[canonical] = normalized.pop(alias)
+
+    for key, value in list(normalized.items()):
+        spec = properties.get(key) or {}
+        expected = spec.get("type")
+        if expected in _NUMERIC_TYPES and isinstance(value, str):
+            text = value.strip()
+            try:
+                normalized[key] = float(text) if expected == "number" else int(text)
+            except ValueError:
+                pass
+        elif isinstance(value, str) and key in ("path", "member", "pattern"):
+            stripped = value.strip()
+            if stripped:
+                normalized[key] = stripped
+    return normalized
+
+
+def validate_arguments(name: str, arguments: dict[str, Any]) -> str:
+    """按工具 JSON Schema 校验参数；返回错误说明（空字符串=通过）。"""
+    schema = _schema_index().get(name)
+    if not schema:
+        return ""
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+    missing = [field for field in required if field not in arguments]
+    if missing:
+        used = "、".join(properties.keys())
+        return (
+            f"缺少必填参数 {missing}。这个工具的参数只能是：{used}。"
+            f"你传的是：{list(arguments.keys())}"
+        )
+    try:
+        from jsonschema import Draft7Validator
+
+        validator = Draft7Validator(schema)
+        errors = sorted(validator.iter_errors(arguments), key=lambda item: list(item.path))
+    except Exception:  # jsonschema 不可用时跳过严格校验
+        return ""
+    if not errors:
+        return ""
+    first = errors[0]
+    location = ".".join(str(part) for part in first.path) or "参数"
+    return f"{location}：{first.message}（必填字段：{required or '无'}）"
+
+
+def execute_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+    """返回 (是否成功, 结果文本)。异常统一转成给模型看的错误文本。"""
+    handler = _HANDLERS.get(name)
+    if handler is None:
+        return False, f"错误：不存在名为 {name!r} 的工具。可用工具：{', '.join(sorted(_HANDLERS))}"
+    arguments = normalize_arguments(name, arguments)
+    schema_error = validate_arguments(name, arguments)
+    if schema_error:
+        return False, f"错误：工具 {name} 的参数不合法 —— {schema_error}。请按上面的字段名重新调用。"
+    try:
+        return True, handler(ctx, **arguments)
+    except ToolError as e:
+        return False, f"错误：{e}"
+    except TypeError as e:
+        return False, f"错误：工具 {name} 的参数不匹配 —— {e}"
+    except Exception as e:  # 兜底：绝不让工具异常把整个 agent 打挂
+        return False, f"错误：{type(e).__name__}: {e}"
+
+
+def approval_detail(name: str, arguments: dict[str, Any]) -> str:
+    """生成给人看的操作摘要。"""
+    if name == "read_pdf":
+        return f"读取 PDF {arguments.get('path')}（页={arguments.get('pages', 'all')}, mode={arguments.get('mode', 'auto')}）"
+    if name == "run_shell":
+        return arguments.get("command", "")
+    if name == "write_file":
+        content = str(arguments.get("content", ""))
+        preview = content[:400] + ("\n..." if len(content) > 400 else "")
+        return f"写入 {arguments.get('path')}（{len(content)} 字符）\n{preview}"
+    if name == "append_file":
+        content = str(arguments.get("content", ""))
+        preview = content[:400] + ("\n..." if len(content) > 400 else "")
+        return f"追加到 {arguments.get('path')}（{len(content)} 字符）\n{preview}"
+    if name == "edit_file":
+        old = str(arguments.get("old_string", ""))[:300]
+        new = str(arguments.get("new_string", ""))[:300]
+        return f"修改 {arguments.get('path')}\n- 旧：{old}\n+ 新：{new}"
+    return json.dumps(arguments, ensure_ascii=False)[:400]

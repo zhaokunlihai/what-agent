@@ -1,0 +1,5 @@
+# 钉钉拉取目录：不要提交敏感数据
+.env
+files/
+messages.jsonl
+*.log
