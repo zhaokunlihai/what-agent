@@ -109,7 +109,7 @@ class Config:
     compact_enabled: bool = True
     compact_at: int = 150_000
     context_window: int = 0
-    compact_keep: int = 8
+    compact_keep: int = 12
     parallel_reads: bool = True
     # 审计日志（本地 JSONL，默认开启；DSAGENT_NO_AUDIT=1 关闭）
     audit_enabled: bool = True
@@ -262,7 +262,7 @@ def load_config(
         compact_enabled=compact_enabled and os.getenv("DSAGENT_NO_COMPACT", "").lower() not in ("1", "true", "yes"),
         compact_at=resolved_compact_at,
         context_window=window,
-        compact_keep=_env_int("DSAGENT_COMPACT_KEEP", 8, 2, 40),
+        compact_keep=_env_int("DSAGENT_COMPACT_KEEP", 12, 2, 40),
         parallel_reads=parallel_reads and os.getenv("DSAGENT_NO_PARALLEL", "").lower() not in ("1", "true", "yes"),
         audit_enabled=os.getenv("DSAGENT_NO_AUDIT", "").strip().lower() not in ("1", "true", "yes", "on"),
         audit_path=(os.getenv("DSAGENT_AUDIT_PATH") or "").strip(),

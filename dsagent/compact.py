@@ -13,18 +13,18 @@ from __future__ import annotations
 import json
 from typing import Any
 
-SUMMARY_SYSTEM = """你是一个对话压缩器。把一段较长的 Agent 工作对话压缩成一份紧凑的「工作笔记」。
-
-要求：
-1. 只保留对后续工作有用的信息：
-   - 用户的目标/要求（包括偏好和约束）
-   - 已经完成了什么（改过哪些文件、跑过什么命令、得到什么结论）
-   - 关键事实和数据（文件路径、行号、数值、错误原因、决策）
-   - 还没解决的问题 / 下一步
-2. 丢掉：寒暄、重复的试探、被推翻的中间方案细节、冗长的工具输出原文。
-3. 用条目化中文，不超过 600 字。
-4. 绝对不要编造对话里没有的信息。
-5. 直接输出笔记正文，不要任何前后缀、不要解释你在做什么。"""
+SUMMARY_SYSTEM = """你是“工作交接文档生成器”。把一段较长的工作对话压缩成一份**详细**的交接笔记，要求：
+1. 详细、具体，不要泛泛概括。以下信息必须保留：
+   - 用户提出的每个明确要求、约束、偏好、口径、格式要求（最好保留原话，用引号）
+   - 每个被创建/修改/读取的文件：完整路径 + 改了什么 + 关键内容
+   - 执行过的命令、关键输出/报错原文
+   - 所有关键数字、日期、金额、比例、行号、字段名
+   - 已确认的结论及其依据；被推翻的方案及原因
+   - 未完成事项、待办、下一步计划
+2. 按“目标 / 已完成 / 关键事实与数据 / 文件与命令 / 未完成与下一步 / 用户偏好”分节，条目化。
+3. 可以长，最多 6000 字；宁可详细，不要漏关键信息。
+4. 绝对不要编造；不确定的写“待确认”。
+5. 只输出笔记正文，不要解释。"""
 
 
 def _text_tokens(text: str) -> float:
@@ -161,46 +161,84 @@ def _fallback_summary(older: list[dict[str, Any]]) -> str:
     return "\n".join(picks[-10:]) or "（较早对话内容已省略）"
 
 
+CHUNK_CHARS = 15000
+MAX_CHUNKS = 6
+SUMMARY_MAX_CHARS = 12000
+
+
+def _summarize(llm: Any, source: str, max_tokens: int = 4096) -> str:
+    if not source.strip() or not hasattr(llm, "complete"):
+        return ""
+    try:
+        return llm.complete(
+            [
+                {"role": "system", "content": SUMMARY_SYSTEM},
+                {"role": "user", "content": "下面是较早的对话记录，请生成详细交接笔记：\n\n" + source},
+            ],
+            max_tokens=max_tokens,
+            temperature=0.2,
+        ).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _split_chunks(older: list[dict[str, Any]], chunk_chars: int = CHUNK_CHARS) -> list[list[dict[str, Any]]]:
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    size = 0
+    for message in older:
+        text = _render_old([message])
+        if current and size + len(text) > chunk_chars:
+            chunks.append(current)
+            current, size = [], 0
+        current.append(message)
+        size += len(text)
+    if current:
+        chunks.append(current)
+    if len(chunks) > MAX_CHUNKS:
+        merged: list[list[dict[str, Any]]] = []
+        per = max(1, len(chunks) // MAX_CHUNKS + 1)
+        for i in range(0, len(chunks), per):
+            merged.append([m for chunk in chunks[i:i + per] for m in chunk])
+        chunks = merged[:MAX_CHUNKS]
+    return chunks
+
+
 def compact_messages(
     llm: Any,
     messages: list[dict[str, Any]],
-    keep_recent: int = 8,
+    keep_recent: int = 12,
 ) -> tuple[list[dict[str, Any]], str]:
-    """返回 (压缩后的消息列表, 摘要文本)。无法压缩时返回原消息和空摘要。"""
     older, kept = split_messages(messages, keep_recent)
     if not older:
         return messages, ""
 
     rendered = _render_old(older)
-    summary = ""
-    if rendered.strip() and hasattr(llm, "complete"):
-        try:
-            summary = llm.complete(
-                [
-                    {"role": "system", "content": SUMMARY_SYSTEM},
-                    {
-                        "role": "user",
-                        "content": "下面是较早的对话记录，请压缩成工作笔记：\n\n"
-                        + rendered[:80000],
-                    },
-                ],
-                max_tokens=4096,
-                temperature=0.2,
-            ).strip()
-        except Exception:
-            summary = ""
+    parts: list[str] = []
+    if len(rendered) <= CHUNK_CHARS:
+        parts = [_summarize(llm, rendered)]
+    else:
+        chunks = _split_chunks(older)
+        for index, chunk in enumerate(chunks, 1):
+            part = _summarize(llm, _render_old(chunk))
+            if part:
+                parts.append(f"## 第 {index}/{len(chunks)} 段对话\n{part}")
+    summary = "\n\n".join(part for part in parts if part).strip()
     if not summary:
         summary = _fallback_summary(older)
+    if len(summary) > SUMMARY_MAX_CHARS:
+        summary = summary[:SUMMARY_MAX_CHARS] + "\n…（摘要过长已截断）"
 
     rebuilt = [
         kept[0],
         {
             "role": "user",
             "content": (
-                f"[历史对话摘要 · 较早的 {len(older)} 条消息已压缩]\n\n{summary}\n\n"
-                "（如需要原文细节，可以重新读文件或让用户补充；不要凭印象编造。）"
+                f"[历史对话摘要 · 详细交接笔记 · 较早的 {len(older)} 条消息已压缩，分 {max(1, len(parts))} 段]\n\n"
+                f"{summary}\n\n"
+                "（这是详细交接笔记；如仍缺细节，可用 history_search 在历史记录里检索原文，不要凭印象编造。）"
             ),
         },
-        {"role": "assistant", "content": "收到，我已了解之前的工作进展，继续。"},
+        {"role": "assistant", "content": "收到，我已了解之前的详细工作进展，继续。"},
     ] + kept[1:]
     return rebuilt, summary

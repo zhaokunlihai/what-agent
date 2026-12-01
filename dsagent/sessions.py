@@ -34,6 +34,10 @@ def new_session_id() -> str:
     return f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
 
 
+def summary_path(session_id: str) -> Path:
+    return ensure_dir() / f"session-{session_id}.summary.md"
+
+
 def state_path(session_id: str) -> Path:
     return ensure_dir() / f"session-{session_id}.json"
 
@@ -65,6 +69,93 @@ def save(state: dict[str, Any]) -> None:
     mtmp = mtarget.with_suffix(".json.tmp")
     mtmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     mtmp.replace(mtarget)
+
+
+def search_transcript(session_id: str, keyword: str, limit: int = 8,
+                      context_chars: int = 80) -> list[dict[str, Any]]:
+    """在 .jsonl 历史里按关键词检索（供模型按需翻更早的细节）。"""
+    path = transcript_path(session_id)
+    kw = (keyword or "").strip()
+    if not path.is_file() or not kw:
+        return []
+    kwl = kw.lower()
+    out: list[dict[str, Any]] = []
+    turn = 0
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        role = obj.get("role")
+        kind = obj.get("type")
+        if role == "user":
+            turn += 1
+        text = ""
+        if role in ("user", "assistant", "tool") and isinstance(obj.get("content"), str):
+            text = obj["content"]
+        elif kind == "tool_call":
+            text = f"{obj.get('name')} {obj.get('arguments')}"
+        if kwl not in text.lower():
+            continue
+        index = text.lower().find(kwl)
+        start = max(0, index - context_chars)
+        end = min(len(text), index + len(kw) + context_chars)
+        snippet = ("…" if start > 0 else "") + text[start:end].replace("\n", " ") + ("…" if end < len(text) else "")
+        out.append({"turn": turn, "role": role or kind or "?", "snippet": snippet})
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
+
+
+def load_transcript_messages(session_id: str, max_messages: int = 2000) -> list[dict[str, Any]]:
+    """从 .jsonl 流水重建完整历史（json 状态可能因压缩而不全）。"""
+    path = transcript_path(session_id)
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        role = obj.get("role")
+        kind = obj.get("type")
+        if role == "user":
+            text = obj.get("content")
+            if isinstance(text, str) and text.strip() and not text.startswith(("[自动接力]", "[系统提醒]")):
+                out.append({"role": "user", "text": text[:4000], "images": 0})
+        elif role == "assistant":
+            text = obj.get("content")
+            if isinstance(text, str) and text.strip():
+                out.append({"role": "assistant", "text": text[:8000], "tools": []})
+        elif kind == "tool_call":
+            out.append({"role": "tool_call", "name": str(obj.get("name") or ""),
+                        "args": str(obj.get("arguments") or "")[:300]})
+        elif role == "tool":
+            content = obj.get("content")
+            text = content if isinstance(content, str) else str(content)
+            ok = obj.get("ok")
+            ok = bool(ok) if ok is not None else not text.startswith("错误：")
+            out.append({"role": "tool", "ok": ok, "preview": text[:500]})
+    return out[-max_messages:]
 
 
 def load(session_id: str | None = None) -> dict[str, Any] | None:

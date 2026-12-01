@@ -177,6 +177,7 @@ class AppState:
         self.last_answer = ""
         self.init_extras()
         self.tabs: dict[str, TabState] = {}
+        self.background: dict[str, TabState] = {}
         self.capabilities: dict = {}
         self.model_health: dict = {"ok": None, "latency_ms": None, "checked_at": 0, "error": ""}
         threading.Thread(target=self._detect_caps, daemon=True).start()
@@ -369,6 +370,7 @@ async def api_reset(request: Request) -> JSONResponse:
     state = get_state()
     state.agent.reset()
     state.agent.session_id = new_session_id()
+    state.agent.session_path = sess.transcript_path(state.agent.session_id)
     state.turns = 0
     return JSONResponse({"ok": True, "session_id": state.agent.session_id})
 
@@ -575,8 +577,12 @@ async def api_sessions(request: Request) -> JSONResponse:
     metas = sess.list_metas(max(1, min(limit, 200)), include_archived=include_archived)
     tab_id = (request.headers.get("x-tab-id") or "").strip()
     current = state.tabs[tab_id].agent.session_id if tab_id in state.tabs else state.agent.session_id
+    try:
+        total = len(sess.list_metas(1000))
+    except Exception:  # noqa: BLE001
+        total = len(metas)
     return JSONResponse({"ok": True, "sessions": metas, "current": current,
-                         "archived": include_archived})
+                         "archived": include_archived, "total": total})
 
 
 async def api_session_select(request: Request) -> JSONResponse:
@@ -768,6 +774,18 @@ async def api_batch(request: Request) -> StreamingResponse | JSONResponse:
 
 
 
+
+def _history_for_ui(session_id: str, fallback_messages: list[dict]) -> list[dict]:
+    """历史消息优先从 .jsonl 重建（完整），失败再回退到 .json 状态。"""
+    if session_id:
+        try:
+            transcript = sess.load_transcript_messages(session_id)
+            if transcript:
+                return transcript[-1500:]
+        except Exception:  # noqa: BLE001
+            pass
+    return _ui_messages(fallback_messages)
+
 def _ui_messages(messages: list[dict]) -> list[dict]:
     """把会话历史整理成前端可渲染的结构（跳过 system，工具调用折叠）。"""
     out: list[dict] = []
@@ -824,7 +842,7 @@ async def api_session_messages(request: Request) -> JSONResponse:
     return JSONResponse({
         "ok": True,
         "session_id": state.agent.session_id,
-        "messages": _ui_messages(state.agent.messages),
+        "messages": _history_for_ui(state.agent.session_id, state.agent.messages),
     })
 
 
@@ -1293,6 +1311,7 @@ async def api_tab_reset(request: Request) -> JSONResponse:
     state, tab = _tab_state(request)
     tab.agent.reset()
     tab.agent.session_id = new_session_id()
+    tab.agent.session_path = sess.transcript_path(tab.agent.session_id)
     tab.active = False
     return JSONResponse({"ok": True, "session_id": tab.agent.session_id, "tab_id": tab.tab_id})
 
@@ -1306,8 +1325,22 @@ async def api_tab_select(request: Request) -> JSONResponse:
     session_id = str(body.get("id") or "").strip()
     if not session_id:
         return JSONResponse({"ok": False, "error": "缺少会话 id"}, status_code=400)
-    if not tab.lock.acquire(blocking=False):
-        return JSONResponse({"ok": False, "error": "这个标签页正在对话，稍后再切"}, status_code=429)
+    busy = tab.lock.locked()
+    if busy:
+        data = sess.load(session_id)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "找不到这个会话"}, status_code=404)
+        running_session = tab.agent.session_id
+        state.background[f"{tab.tab_id}:{running_session}"] = tab
+        if len(state.background) > 10:
+            for old_key in list(state.background)[:-10]:
+                if not state.background[old_key].active:
+                    state.background.pop(old_key, None)
+        new_tab = TabState(state, tab.tab_id)
+        new_tab.agent.load_state(data)
+        state.tabs[tab.tab_id] = new_tab
+        return JSONResponse({"ok": True, "session_id": new_tab.agent.session_id,
+                             "tab_id": tab.tab_id, "background": running_session})
     try:
         data = sess.load(session_id)
         if data is None:
@@ -1326,9 +1359,9 @@ async def api_tab_messages(request: Request) -> JSONResponse:
         if data is None:
             return JSONResponse({"ok": False, "error": "找不到这个会话"}, status_code=404)
         return JSONResponse({"ok": True, "session_id": session_id,
-                             "messages": _ui_messages(data.get("messages") or [])})
+                             "messages": _history_for_ui(session_id, data.get("messages") or [])})
     return JSONResponse({"ok": True, "session_id": tab.agent.session_id,
-                         "messages": _ui_messages(tab.agent.messages)})
+                         "messages": _history_for_ui(tab.agent.session_id, tab.agent.messages)})
 
 
 async def api_tab_status(request: Request) -> JSONResponse:
@@ -1935,8 +1968,35 @@ async def api_open_folder(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "path": str(directory)})
 
 
+
+async def api_tab_background(request: Request) -> JSONResponse:
+    state = get_state()
+    items = []
+    for key, tab in list(state.background.items()):
+        items.append({"key": key, "session_id": tab.agent.session_id,
+                      "active": bool(tab.active)})
+    return JSONResponse({"ok": True, "items": items,
+                         "active": sum(1 for x in items if x["active"])})
+
+
+
+async def api_session_summary(request: Request) -> JSONResponse:
+    session_id = str(request.query_params.get("id") or "").strip()
+    if not session_id:
+        return JSONResponse({"ok": False, "error": "缺少会话 id"}, status_code=400)
+    path = sess.summary_path(session_id)
+    if not path.is_file():
+        return JSONResponse({"ok": False, "error": "这个会话还没有压缩摘要"}, status_code=404)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    return JSONResponse({"ok": True, "session_id": session_id, "text": text[:20000]})
+
+
 routes = [
     Route("/api/session/messages", api_session_messages),
+    Route("/api/session/summary", api_session_summary),
     Route("/api/chat/stop", api_chat_stop, methods=["POST"]),
     Route("/api/chat/status", api_chat_status),
     Route("/api/chat/events", api_chat_events),
@@ -1967,6 +2027,7 @@ routes = [
     Route("/api/tab/select", api_tab_select, methods=["POST"]),
     Route("/api/tab/messages", api_tab_messages),
     Route("/api/tab/status", api_tab_status),
+    Route("/api/tab/background", api_tab_background),
     Route("/api/tab/events", api_tab_events),
     Route("/api/tab/stop", api_tab_stop, methods=["POST"]),
     Route("/api/tab/export", api_tab_export),

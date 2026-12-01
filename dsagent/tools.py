@@ -83,6 +83,8 @@ class ToolContext:
         self.skills: dict = {}
         # 任务清单（todo_write 维护；Agent 用它判断"还没干完不许结束"）
         self.todos: list[dict[str, str]] = []
+        # 当前会话（history_search 用；由主循环每轮注入）
+        self.session_id: str = ""
 
     def resolve(self, raw: str) -> Path:
         p = Path(raw).expanduser()
@@ -1510,6 +1512,43 @@ TASK_TOOL: dict[str, Any] = {
     },
 }
 
+def tool_history_search(ctx: ToolContext, query: str, limit: int = 8) -> str:
+    """在历史记录里按关键词找更早的细节（只读，不改状态）。"""
+    from . import sessions as _sess
+
+    if not ctx.session_id:
+        return "当前没有会话历史可查。"
+    hits = _sess.search_transcript(ctx.session_id, str(query or ""), int(limit or 8))
+    if not hits:
+        return f"历史记录里没有找到包含「{query}」的内容。"
+    lines = [f"# 历史检索：{query}（共 {len(hits)} 条匹配）", ""]
+    for item in hits:
+        lines.append(f"- [第 {item.get('turn', '?')} 轮/{item.get('role', '?')}] {item.get('snippet', '')}")
+    lines.append("")
+    lines.append("（以上是历史原文片段；引用时按原文，不要编造。）")
+    return "\n".join(lines)
+
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "history_search",
+        "description": (
+            "在当前会话的历史记录(.jsonl)里检索更早的对话细节。"
+            "上下文压缩后你只能看到摘要+最近消息；需要更早的原话、数字、文件路径、结论时用它，"
+            "不要凭印象编造。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词，如文件名、数字、结论"},
+                "limit": {"type": "integer", "description": "最多返回几条，默认 8"},
+            },
+            "required": ["query"],
+        },
+    },
+})
+
 # 需要用户确认的工具
 NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell"}
 
@@ -1524,6 +1563,7 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "load_skill": tool_load_skill,
     "list_skills": tool_list_skills,
     "remember": tool_remember,
+    "history_search": tool_history_search,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "list_files": tool_list_files,

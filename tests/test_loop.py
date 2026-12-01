@@ -170,7 +170,7 @@ def main() -> int:
 
     print("\n== 8. 手动压缩 ==")
     script = [{"content": f"收到第 {i} 条" } for i in range(1, 7)]
-    agent = make_agent(tmp, script)
+    agent = make_agent(tmp, script, compact_keep=4)  # 显式小保留，验证压缩逻辑（默认 12 时 6 轮不触发）
     for i in range(1, 7):
         agent.run_turn(f"第 {i} 条消息：记住 {i}")
     before = len(agent.messages)

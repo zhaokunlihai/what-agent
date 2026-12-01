@@ -172,4 +172,9 @@ def build_system_prompt(*args, **kwargs):  # type: ignore[misc]
     extra = _prompt_override()
     if extra:
         text = text + "\n\n## 当前岗位的补充规则（Web 控制台配置）\n" + extra
+    text = text + (
+        "\n\n## 历史细节\n"
+        "- 上下文里只有较早对话的摘要；需要更早的原话、数字、文件路径时，"
+        "先调用 history_search 检索历史记录，不要凭印象编造。"
+    )
     return text

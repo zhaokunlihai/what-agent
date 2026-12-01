@@ -315,8 +315,13 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 if low == "/clear":
                     agent.reset()
+                    from .sessions import new_session_id as _new_sid
+                    from . import sessions as _sess
+
+                    agent.session_id = _new_sid()
+                    agent.session_path = _sess.transcript_path(agent.session_id)
                     pending_images.clear()
-                    ui.info(f"上下文已清空（会话 {agent.session_id} 保留）")
+                    ui.info(f"已新建会话 {agent.session_id}（旧会话仍保留）")
                     continue
                 if low == "/id":
                     ui.info(f"当前会话：{agent.session_id}")

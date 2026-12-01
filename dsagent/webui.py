@@ -220,7 +220,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .bubble th,.bubble td{border:1px solid var(--line2); padding:5px 8px}
   .nav-extra{display:flex; flex-wrap:wrap; gap:4px; padding:2px 4px}
   .nav-extra button{font-size:12px; padding:5px 7px}
-  #atMenu{position:absolute; left:18px; bottom:110px; width:min(520px,86vw); max-height:240px;
+  #atMenu{position:fixed; left:18px; bottom:90px; width:min(520px,86vw); max-height:240px;
     overflow:auto; background:var(--card); border:1px solid var(--line2); border-radius:10px;
     z-index:20; box-shadow:0 12px 30px rgba(0,0,0,.35)}
   #atMenu div{padding:6px 10px; font-size:12.5px; cursor:pointer; color:var(--text)}
@@ -474,9 +474,30 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 const _urlTab = new URLSearchParams(location.search).get('tab');
-const TAB_ID = (_urlTab || sessionStorage.getItem('ds-tab-id') ||
+let TAB_ID = (_urlTab || sessionStorage.getItem('ds-tab-id') ||
   (crypto.randomUUID ? crypto.randomUUID() : 'tab-' + Date.now())).slice(0, 64);
 sessionStorage.setItem('ds-tab-id', TAB_ID);
+// 复制标签页会连 sessionStorage 一起复制，导致两个标签共用同一个后端会话。
+// 用 BroadcastChannel 探测：如果已存在同 ID 的标签，就换一个新 ID，保证标签独立。
+let _tabChannel = null;
+try { _tabChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('ds-tab-registry') : null; } catch (e) { _tabChannel = null; }
+const tabIdReady = (async () => {
+  if (!_tabChannel) return;
+  const base = TAB_ID;
+  let conflict = false;
+  _tabChannel.onmessage = (e) => {
+    const d = e.data || {};
+    if (d.type === 'pong' && d.id === TAB_ID) conflict = true;
+    if (d.type === 'ping' && d.id === TAB_ID) _tabChannel.postMessage({ type: 'pong', id: TAB_ID });
+  };
+  _tabChannel.postMessage({ type: 'ping', id: base });
+  await new Promise(r => setTimeout(r, 450));
+  if (conflict) {
+    TAB_ID = ((crypto.randomUUID ? crypto.randomUUID() : 'tab-' + Date.now()) + '-dup').slice(0, 64);
+    sessionStorage.setItem('ds-tab-id', TAB_ID);
+    _tabChannel.postMessage({ type: 'hello', id: TAB_ID });
+  }
+})();
 const _rawFetch = window.fetch.bind(window);
 window.fetch = (url, opts = {}) => {
   try { opts.headers = new Headers(opts.headers || {}); opts.headers.set('X-Tab-Id', TAB_ID); } catch (e) {}
@@ -485,6 +506,7 @@ window.fetch = (url, opts = {}) => {
 const LS_DRAFT = 'ds-draft-';
 let currentSession = '';
 let lastPayload = null;
+let streamEpoch = 0;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const thread = $('thread');
 const logEl = $('log');
@@ -644,6 +666,7 @@ async function runChat(payload, userLabel) {
   setBusy(true);
   try { localStorage.removeItem(LS_DRAFT + (currentSession || 'default')); } catch (e) {}
   const state = {answer: '', done: false};
+  const myEpoch = streamEpoch;
   try {
     const resp = await fetch('/api/tab/chat', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
@@ -659,6 +682,7 @@ async function runChat(payload, userLabel) {
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
+      if (myEpoch !== streamEpoch) { try { await reader.cancel(); } catch (e) {} return; }
       buf += decoder.decode(value, {stream: true});
       const parts = buf.split('\n\n'); buf = parts.pop();
       for (const part of parts) {
@@ -668,6 +692,7 @@ async function runChat(payload, userLabel) {
         applyEvent(ev, turn, state);
       }
     }
+    if (myEpoch !== streamEpoch) return;
     if (!state.answer) turn.bubble.innerHTML = '<span class="muted">（已停止或没有文字回复）</span>';
     decorateCode(turn.bubble);
     decorateTables(turn.bubble);
@@ -764,6 +789,10 @@ async function loadInfo() {
     }
     updateThinkingBtn();
     updateHealth(info.model_health);
+    try {
+      const bg = await (await fetch('/api/tab/background')).json();
+      if (bg.active) statusEl.textContent = '后台还有 ' + bg.active + ' 个任务在跑（可切回对应会话查看）';
+    } catch (e) {}
     loadSessions();
   } catch (e) {}
 }
@@ -815,6 +844,9 @@ async function loadSessions() {
       acts.appendChild(pin); acts.appendChild(ren); acts.appendChild(arc); acts.appendChild(del);
       item.appendChild(acts);
       item.onclick = async () => {
+        statusEl.textContent = busy ? '当前任务继续在后台跑，正在切换会话…' : '正在切换会话…';
+        streamEpoch += 1;
+        setBusy(false);
         const res = await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id})});
         const d = await res.json();
         if (d.ok) { switchView('chat'); await loadHistory(s.id); loadInfo(); }
@@ -823,6 +855,11 @@ async function loadSessions() {
       box.appendChild(item);
     });
     if (!(r.sessions || []).length) box.appendChild(el('div', 'muted', '还没有历史会话'));
+    const more = el('div', 'session-item');
+    more.appendChild(el('div', 't', '🗂 全部会话' + (r.total ? '（' + r.total + '）' : '')));
+    more.appendChild(el('div', 'm', '搜索/浏览全部历史会话'));
+    more.onclick = () => switchView('sessions');
+    box.appendChild(more);
   } catch (e) {}
 }
 
@@ -928,31 +965,46 @@ async function loadHistory(sessionId) {
   try {
     const url = '/api/tab/messages' + (sessionId ? '?id=' + encodeURIComponent(sessionId) : '');
     const d = await (await fetch(url)).json();
+    const all = d.messages || [];
     thread.innerHTML = '';
-    let msgs = d.messages || [];
-    if (!msgs.length) { welcome.classList.remove('hidden'); return; }
-    const total = msgs.length;
-    if (msgs.length > 120) msgs = msgs.slice(-120);
+    if (!all.length) { welcome.classList.remove('hidden'); return; }
     welcome.classList.add('hidden');
-    msgs.forEach(m => {
-      if (m.role === 'user') {
-        addMsg('user', m.text || ('（' + (m.images || 0) + ' 张图片）'));
-      } else if (m.role === 'assistant') {
-        const turn = addMsg('assistant', m.text || '');
-        (m.tools || []).forEach(tc => addTool(turn, true, '⚙ ' + tc.name, tc.args || '', ''));
-        addFileCards(turn, turn.bubble, m.text || '');
-        if (!m.text && !(m.tools || []).length) turn.msg.remove();
-      } else if (m.role === 'tool') {
-        const chip = el('div', 'tool ' + (m.ok ? 'ok' : 'err'));
-        chip.textContent = (m.ok ? '  ✓ ' : '  ✗ ') + (m.preview || '');
-        chip.onclick = () => chip.classList.toggle('open');
-        thread.appendChild(chip);
+    let limit = Math.min(all.length, 120);
+    const render = () => {
+      thread.innerHTML = '';
+      const msgs = all.slice(-limit);
+      if (all.length > limit) {
+        const bar = el('div', 'history-sep');
+        const btn = el('button', 'ghost', '↑ 显示更早的 ' + (all.length - limit) + ' 条');
+        btn.onclick = () => { limit = Math.min(all.length, limit + 200); render(); };
+        bar.appendChild(btn);
+        thread.appendChild(bar);
       }
-    });
-    if (!thread.querySelector('.msg')) { welcome.classList.remove('hidden'); return; }
-    if (total > msgs.length) thread.insertBefore(el('div', 'history-sep', '（超长会话，仅显示最近 ' + msgs.length + ' 条）'), thread.firstChild);
-    thread.insertBefore(el('div', 'history-sep', '↑ 以上是历史消息，下面是新的对话'), thread.firstChild);
-    logEl.scrollTop = logEl.scrollHeight;
+      msgs.forEach(m => {
+        if (m.role === 'user') {
+          addMsg('user', m.text || ('（' + (m.images || 0) + ' 张图片）'));
+        } else if (m.role === 'assistant') {
+          const turn = addMsg('assistant', m.text || '');
+          (m.tools || []).forEach(tc => addTool(turn, true, '⚙ ' + tc.name, tc.args || '', ''));
+          if (!m.text && !(m.tools || []).length) turn.msg.remove();
+        } else if (m.role === 'tool_call') {
+          const chip = el('div', 'tool');
+          chip.appendChild(el('span', 'name', '⚙ ' + (m.name || '')));
+          chip.appendChild(document.createTextNode(' ' + (m.args || '')));
+          chip.onclick = () => chip.classList.toggle('open');
+          thread.appendChild(chip);
+        } else if (m.role === 'tool') {
+          const chip = el('div', 'tool ' + (m.ok ? 'ok' : 'err'));
+          chip.textContent = (m.ok ? '  ✓ ' : '  ✗ ') + (m.preview || '');
+          chip.onclick = () => chip.classList.toggle('open');
+          thread.appendChild(chip);
+        }
+      });
+      if (!thread.querySelector('.msg')) { welcome.classList.remove('hidden'); return; }
+      thread.insertBefore(el('div', 'history-sep', '↑ 以上是历史消息，下面是新的对话'), thread.firstChild);
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+    render();
   } catch (e) {
     statusEl.textContent = '加载历史失败：' + e;
   }
@@ -1302,14 +1354,14 @@ async function resumeActive() {
 /* ================================================================
    v24：扩展功能
    ================================================================ */
-const EXTRA_VIEWS = ['queue', 'templates', 'docs', 'results', 'schedule', 'archive', 'files', 'prompt'];
+const EXTRA_VIEWS = ['queue', 'templates', 'docs', 'results', 'schedule', 'archive', 'files', 'prompt', 'sessions'];
 
 /* 扩展导航按钮 */
 (function addExtraNav() {
   const nav = $('sideNav');
   const items = [
     ['queue', '🧵 队列'], ['templates', '📋 模板'], ['docs', '📚 资料'],
-    ['results', '🗂 结果'], ['schedule', '⏰ 定时'], ['archive', '🗄 归档'], ['files', '📄 文件'], ['prompt', '📝 提示词'],
+    ['results', '🗂 结果'], ['schedule', '⏰ 定时'], ['archive', '🗄 归档'], ['files', '📄 文件'], ['prompt', '📝 提示词'], ['sessions', '🗂 全部会话'],
   ];
   items.forEach(([view, label]) => {
     const b = el('button', '', label);
@@ -1379,7 +1431,7 @@ input.addEventListener('input', () => {
       const d = await (await fetch('/api/files?q=' + encodeURIComponent(q))).json();
       let box = $('atMenu');
       if (!d.files || !d.files.length) { if (box) box.remove(); return; }
-      if (!box) { box = el('div'); box.id = 'atMenu'; document.querySelector('footer').appendChild(box); }
+      if (!box) { box = el('div'); box.id = 'atMenu'; document.body.appendChild(box); }
       box.innerHTML = '';
       d.files.slice(0, 20).forEach(path => {
         const row = el('div', '', '@ ' + path);
@@ -1500,6 +1552,7 @@ async function loadExtraPanel(name) {
     if (name === 'archive') return archivePanel(box);
     if (name === 'files') return filesPanel(box);
     if (name === 'prompt') return promptPanel(box);
+    if (name === 'sessions') return sessionsPanel(box);
   } catch (e) { box.innerHTML = '<h2>加载失败</h2><pre class="box">' + escapeHtml(String(e)) + '</pre>'; }
 }
 
@@ -2104,6 +2157,73 @@ function addPinButton(msg, role, bubble) {
   };
   msg.appendChild(pin);
 }
+async function sessionsPanel(box) {
+  box.innerHTML = '<h2>全部历史会话</h2>';
+  const bar = el('div', 'toolbar');
+  const q = el('input', 'field'); q.placeholder = '按标题/ID 过滤…'; q.style.flex = '1';
+  const refresh = el('button', 'ghost', '刷新');
+  bar.appendChild(q); bar.appendChild(refresh);
+  const list = el('div'); list.style.marginTop = '10px';
+  box.appendChild(bar); box.appendChild(list);
+  let all = [];
+  const render = () => {
+    const kw = (q.value || '').trim().toLowerCase();
+    list.innerHTML = '';
+    const items = all.filter(s => !kw || (s.title || '').toLowerCase().includes(kw) || s.id.toLowerCase().includes(kw));
+    let last = '';
+    if (!items.length) { list.innerHTML = '<div class="muted">没有匹配的会话</div>'; return; }
+    items.forEach(s => {
+      const group = sessionGroupOf(s.updated_at);
+      if (group !== last) { last = group; list.appendChild(el('div', 'session-group', group)); }
+      const card = el('div', 'card-mini');
+      const t = el('div', 't', (s.pinned ? '📌 ' : '') + (s.title || s.id));
+      const m = el('div', 'm', s.id + ' · ' + (s.turns || 0) + ' 轮 · ' + (s.updated_at || '').replace('T', ' ').slice(0, 16));
+      card.appendChild(t); card.appendChild(m);
+      const row = el('div', 'toolbar');
+      const open = el('button', 'primary', '打开');
+      open.onclick = async () => {
+        statusEl.textContent = busy ? '当前任务继续在后台跑，正在切换会话…' : '正在切换会话…';
+        streamEpoch += 1;
+        setBusy(false);
+        const r = await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id})});
+        const d = await r.json();
+        if (d.ok) { switchView('chat'); await loadHistory(s.id); loadInfo(); }
+        else statusEl.textContent = '打开失败：' + (d.error || '');
+      };
+      const pin = el('button', 'ghost', s.pinned ? '取消置顶' : '置顶');
+      pin.onclick = async () => {
+        await fetch('/api/session/pin', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id, pinned: !s.pinned})});
+        loadAll();
+      };
+      const ren = el('button', 'ghost', '改名');
+      ren.onclick = async () => {
+        const title = prompt('会话标题：', s.title || '');
+        if (title === null) return;
+        await fetch('/api/session/rename', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id, title})});
+        loadAll();
+      };
+      const arc = el('button', 'ghost', '归档');
+      arc.onclick = async () => {
+        await fetch('/api/session/archive', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id, archived: true})});
+        loadAll(); loadSessions();
+      };
+      const sum = el('button', 'ghost', '摘要');
+      sum.onclick = () => openPreview('output/summaries/session-' + s.id + '.md');
+      row.appendChild(open); row.appendChild(pin); row.appendChild(ren); row.appendChild(arc); row.appendChild(sum);
+      card.appendChild(row);
+      list.appendChild(card);
+    });
+  };
+  const loadAll = async () => {
+    const d = await (await fetch('/api/sessions?limit=200')).json();
+    all = d.sessions || [];
+    render();
+  };
+  q.addEventListener('input', render);
+  refresh.onclick = loadAll;
+  await loadAll();
+}
+
 async function promptPanel(box) {
   box.innerHTML = '<h2>系统提示词（岗位规则）</h2><div class="muted">保存不同岗位的规则，激活后新会话生效（会重建 Agent）。</div>';
   const data = await (await fetch('/api/prompt')).json();
@@ -2172,6 +2292,7 @@ $('btnTheme').onclick = () => applyTheme(document.body.classList.contains('light
 
 let historyLoaded = false;
 async function boot() {
+  await tabIdReady;
   await loadInfo();
   try {
     const st = await (await fetch('/api/tab/status')).json();

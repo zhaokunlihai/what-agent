@@ -296,11 +296,14 @@ class Agent:
             pass
 
     def reset(self) -> None:
+        # 先把当前会话完整落盘（空会话不会被写），再清空内存状态。
+        # 注意：清空后不要再 save_state()，否则会用空状态覆盖刚才的旧会话历史。
+        self.save_state()
         self.messages = [self.messages[0]]
         self.last_answer = ""
         self.last_prompt_tokens = 0
         self._compact_watermark = 0
-        self.save_state()
+        self.turns = 0
 
     # ------------------------------------------------------------------ 上下文压缩
     def _context_pressure(self) -> int:
@@ -412,6 +415,17 @@ class Agent:
         self.last_prompt_tokens = 0
         self._compact_watermark = len(self.messages)
         self.save_state()
+        try:
+            from datetime import datetime as _dt
+
+            out_dir = self.cfg.workspace / "output" / "summaries"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            body = (f"# 会话压缩摘要\n\n- 会话：{self.session_id}\n- 时间：{_dt.now():%Y-%m-%d %H:%M:%S}\n"
+                    f"- 压缩前消息：{before} 条\n\n{summary}\n")
+            (out_dir / f"session-{self.session_id}.md").write_text(body, encoding="utf-8")
+            self.session_path.with_suffix(".summary.md").write_text(body, encoding="utf-8")
+        except OSError:
+            pass
         self._log({"type": "compact", "before": before, "after": len(self.messages)})
         self.ui.info(
             f"上下文已压缩：{before} 条 → {len(self.messages)} 条，摘要 {len(summary)} 字"
@@ -462,6 +476,7 @@ class Agent:
         # 每轮开始刷新环境，保证模型看到的是最新工作区
         self._refresh_context()
         self.messages[0]["content"] = self._system_prompt()
+        self.ctx.session_id = self.session_id
         self._tool_cache.clear()
         # 上一轮清单已全部完成 → 新任务重新开始记
         if self.ctx.todos and all(item.get("status") == "completed" for item in self.ctx.todos):
