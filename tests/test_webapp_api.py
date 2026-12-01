@@ -72,6 +72,15 @@ def main() -> int:
     r = client.post("/api/session/select", json={"id": "no-such-session"})
     check("切换不存在的会话 → 404", r.status_code == 404, str(r.status_code))
 
+    _sel_sid = "20261201-000000-select"
+    sess.save({"id": _sel_sid, "created_at": "2026-12-01T00:00:00", "turns": 1,
+               "totals": {}, "messages": [{"role": "system", "content": "s"},
+                                          {"role": "user", "content": "hi"},
+                                          {"role": "assistant", "content": "ok"}]})
+    r = client.post("/api/tab/select", json={"id": _sel_sid}, headers={"X-Tab-Id": "select-test"})
+    check("空闲标签切换会话", r.status_code == 200 and r.json().get("ok") is True, str(r.status_code))
+    sess.delete_session(_sel_sid)
+
     print("\n== 3. 统计/记忆/技能/审计 ==")
     r = client.get("/api/stats")
     stats = r.json() if r.status_code == 200 else {}

@@ -1341,6 +1341,8 @@ async def api_tab_select(request: Request) -> JSONResponse:
         state.tabs[tab.tab_id] = new_tab
         return JSONResponse({"ok": True, "session_id": new_tab.agent.session_id,
                              "tab_id": tab.tab_id, "background": running_session})
+    if not tab.lock.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "正在切换，请稍后再试"}, status_code=429)
     try:
         data = sess.load(session_id)
         if data is None:
