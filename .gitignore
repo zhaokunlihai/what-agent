@@ -34,3 +34,10 @@ demo/
 *.pdf
 notes.txt
 readme_a.md
+big_module.py
+demo/.dsagent_images/
+work/
+DEPLOY-内网.md
+gen_graphdb_doc.py
+测试/
+
