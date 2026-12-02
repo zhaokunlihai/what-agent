@@ -468,6 +468,42 @@ def tool_grep(
     return f"# 匹配 {len(hits)} 条（扫描 {scanned} 个文件）\n" + "\n".join(hits) + tail
 
 
+def tool_read_image(ctx: ToolContext, path: str, max_images: int = 4) -> str:
+    """读取本地图片（截图/扫描件/照片）并注入给多模态模型直接查看。"""
+    from .images import ImageError, encode_image
+
+    raw = str(path or "").strip()
+    if not raw:
+        raise ToolError("缺少图片路径")
+    items = [item.strip() for item in re.split(r"[,;，；\n]", raw) if item.strip()]
+    if not items:
+        raise ToolError("缺少图片路径")
+    limit = max(1, min(4, int(max_images or 4)))
+    attached: list[str] = []
+    errors: list[str] = []
+    for item in items[:limit]:
+        p = ctx.resolve_read(item)
+        if not p.is_file():
+            errors.append(f"{item}（不存在）")
+            continue
+        try:
+            encoded = encode_image(p, ctx.workspace)
+        except ImageError as exc:
+            errors.append(f"{item}（{exc}）")
+            continue
+        ctx.images_out.append(encoded)
+        attached.append(ctx.rel(p))
+    if not attached:
+        raise ToolError("没有可读取的图片：" + "；".join(errors or items))
+    lines = [f"# 已附上 {len(attached)} 张图片，请直接查看图片内容", ""]
+    lines.extend(f"- {name}" for name in attached)
+    if errors:
+        lines.append("未附加：" + "；".join(errors))
+    lines.append("")
+    lines.append("请根据图片里的文字/表格/数字回答，不要凭文件名猜测。")
+    return "\n".join(lines)
+
+
 def tool_read_pdf(
     ctx: ToolContext,
     path: str,
@@ -1720,6 +1756,26 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "read_image",
+        "description": (
+            "读取本地图片（截图、扫描件、照片）并直接交给多模态模型查看，"
+            "用来识别图片里的文字、表格、数字、印章等。"
+            "path 支持一次传多张（用逗号/分号分隔），最多 4 张。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "图片路径，多张用逗号分隔"},
+                "max_images": {"type": "integer", "description": "最多读取几张，默认 4"},
+            },
+            "required": ["path"],
+        },
+    },
+})
+
 # 需要用户确认的工具
 NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template"}
 
@@ -1727,6 +1783,7 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
     "append_file": tool_append_file,
     "read_pdf": tool_read_pdf,
+    "read_image": tool_read_image,
     "read_office": tool_read_office,
     "find_files": tool_find_files,
     "read_archive": tool_read_archive,
