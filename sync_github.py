@@ -23,6 +23,7 @@ OWNER = os.getenv("GITHUB_SYNC_OWNER", "zhaokunlihai")
 REPO = os.getenv("GITHUB_SYNC_REPO", "what-agent")
 API = "https://api.github.com"
 LOG = ROOT / "output" / "sync-github.log"
+LOCK = ROOT / "output" / ".sync-github.lock"
 
 
 def log(message: str) -> None:
@@ -45,6 +46,26 @@ def token() -> str:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def acquire_lock() -> bool:
+    try:
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        if LOCK.exists():
+            age = time.time() - LOCK.stat().st_mtime
+            if age < 600:
+                return False
+        LOCK.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+    except OSError:
+        return True
+
+
+def release_lock() -> None:
+    try:
+        LOCK.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def run(*args: str) -> int:
@@ -74,6 +95,10 @@ def sync(token_value: str) -> str:
         for _ in range(4):
             try:
                 resp = client.request(method, url, **kwargs)
+                if resp.status_code in (403, 429):
+                    time.sleep(30)
+                    last = resp
+                    continue
                 if resp.status_code < 500:
                     return resp
                 last = resp
@@ -94,7 +119,7 @@ def sync(token_value: str) -> str:
         # 今天已经同步过就跳过（避免 Windows 任务和 Agent 任务重复提交）
         latest = req(client, "GET", f"{base}/commits/main").json()
         latest_date = (latest.get("commit", {}).get("author", {}).get("date") or "")[:10]
-        if latest_date == dt.date.today().isoformat():
+        if latest_date == dt.date.today().isoformat() and os.getenv("SYNC_FORCE") != "1":
             return f"今天已同步过（远端 {latest.get('sha', '')[:10]}），跳过"
 
         def upload(path: str):
@@ -121,6 +146,16 @@ def sync(token_value: str) -> str:
 
 
 def main() -> int:
+    if not acquire_lock():
+        log("另一个同步正在进行，跳过")
+        return 0
+    try:
+        return _main_locked()
+    finally:
+        release_lock()
+
+
+def _main_locked() -> int:
     value = token()
     if not value:
         log("失败：没有 token（设置 GITHUB_TOKEN 或 output/.github-sync-token）")
