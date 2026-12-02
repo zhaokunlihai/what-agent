@@ -1518,7 +1518,7 @@ PARALLEL_TASK_TOOL: dict[str, Any] = {
     "function": {
         "name": "task_parallel",
         "description": (
-            "【仅当用户在本轮明确要求“并行”时才使用】一次派出 2 个互相独立的子 agent 同时执行。"
+            "【仅当用户在本轮明确要求“并行”时才使用】一次派出最多 6 个互相独立的子 agent 同时执行。"
             "每个子任务必须没有先后依赖、不写同一个文件。"
             "有依赖的任务请改用 task 串行执行；普通情况一律用 task。"
         ),
@@ -1527,7 +1527,7 @@ PARALLEL_TASK_TOOL: dict[str, Any] = {
             "properties": {
                 "tasks": {
                     "type": "array",
-                    "description": "2 个互相独立的子任务",
+                    "description": "最多 6 个互相独立的子任务",
                     "items": {
                         "type": "object",
                         "properties": {

@@ -1236,7 +1236,7 @@ class Agent:
             prompt = str(item.get("prompt") or "").strip()
             if prompt:
                 tasks.append((str(item.get("description") or "子任务").strip() or "子任务", prompt))
-        tasks = tasks[:2]
+        tasks = tasks[:6]
         if len(tasks) < 2:
             return False, "错误：并行至少需要 2 个带 prompt 的子任务；只有 1 个请用 task"
         if self.depth >= self.cfg.max_subagent_depth:

@@ -177,6 +177,6 @@ def build_system_prompt(*args, **kwargs):  # type: ignore[misc]
         "- 上下文里只有较早对话的摘要；需要更早的原话、数字、文件路径时，"
         "先调用 history_search 检索历史记录，不要凭印象编造。\n"
         "- 默认用 task 串行派子 agent；只有用户在本轮明确说“并行/同时派/parallel”时，"
-        "才可以用 task_parallel（最多 2 个、必须互相独立）。**默认情况下 task_parallel 工具不会提供给你**，不要尝试调用。"
+        "才可以用 task_parallel（最多 6 个、必须互相独立）。**默认情况下 task_parallel 工具不会提供给你**，不要尝试调用。"
     )
     return text
