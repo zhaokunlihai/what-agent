@@ -1643,6 +1643,81 @@ def _fill_xlsx(path: Path, mapping: dict, missing: list[str]) -> None:
     workbook.save(str(path))
 
 
+def tool_merge_files(ctx: ToolContext, inputs, output: str, with_headers: bool = True,
+                     overwrite: bool = False) -> str:
+    """按给定顺序把多个文件合并成一个（md/txt 直接拼接；docx 保留内容与格式）。"""
+    import shutil
+
+    if isinstance(inputs, str):
+        raw_items = [item.strip() for item in re.split(r"[,;，；\n]", inputs) if item.strip()]
+    elif isinstance(inputs, list):
+        raw_items = [str(item).strip() for item in inputs if str(item).strip()]
+    else:
+        raise ToolError("inputs 必须是文件路径数组或逗号分隔字符串")
+    if len(raw_items) < 2:
+        raise ToolError("合并至少需要 2 个文件")
+    sources = []
+    for item in raw_items:
+        path = ctx.resolve_read(item)
+        if not path.is_file():
+            raise ToolError(f"文件不存在：{item}")
+        sources.append(path)
+    suffixes = {path.suffix.lower() for path in sources}
+    if len(suffixes) != 1:
+        raise ToolError("被合并的文件后缀必须一致")
+    suffix = suffixes.pop()
+    if suffix not in (".md", ".txt", ".docx"):
+        raise ToolError("merge_files 支持 .md/.txt/.docx；Excel 请让子 agent 先写 md/docx")
+    out = ctx.resolve(str(output))
+    if out.suffix.lower() != suffix:
+        raise ToolError("输出文件后缀要和其他文件一致")
+    if out.exists() and not overwrite:
+        raise ToolError(f"输出文件已存在：{output}（需要覆盖请传 overwrite=true）")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if suffix in (".md", ".txt"):
+        chunks = []
+        for path in sources:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            if with_headers:
+                chunks.append(f"## {path.stem}\n\n{text}")
+            else:
+                chunks.append(text)
+        out.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+    else:
+        import docx
+        from copy import deepcopy
+        from docx.oxml.ns import qn
+
+        shutil.copyfile(sources[0], out)
+        target = docx.Document(str(out))
+        body = target.element.body
+        sect_pr = body.find(qn("w:sectPr"))
+        for path in sources[1:]:
+            source = docx.Document(str(path))
+            source_body = source.element.body
+            if with_headers:
+                heading = target.add_paragraph()
+                run = heading.add_run(f"## {path.stem}")
+                run.bold = True
+            for child in list(source_body):
+                if child.tag == qn("w:sectPr"):
+                    continue
+                clone = deepcopy(child)
+                if sect_pr is not None:
+                    sect_pr.addprevious(clone)
+                else:
+                    body.append(clone)
+        target.save(str(out))
+
+    try:
+        shown = out.relative_to(ctx.workspace)
+    except ValueError:
+        shown = out
+    names = " → ".join(path.stem for path in sources)
+    return f"已合并 {len(sources)} 个文件：{names}\n输出：{shown}"
+
+
 def tool_fill_template(ctx: ToolContext, template: str, output: str, data, overwrite: bool = False) -> str:
     """用 JSON 数据填充 Word/Excel 模板里的 {{占位符}}，保留原样式，另存为新文件。"""
     import json as _json
@@ -1776,8 +1851,31 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "merge_files",
+        "description": (
+            "按给定顺序把多个文件合并成一个。并行子 agent 的正确做法："
+            "每个子 agent 只写自己的独立文件，全部完成后再用本工具按顺序合并。"
+            "支持 .md/.txt（文本拼接，可加文件标题）和 .docx（保留内容与格式）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "inputs": {"type": "array", "items": {"type": "string"},
+                           "description": "要合并的文件路径，按期望顺序排列"},
+                "output": {"type": "string", "description": "合并后的输出文件路径"},
+                "with_headers": {"type": "boolean", "description": "是否给每段加文件名标题，默认 true"},
+                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖，默认 false"},
+            },
+            "required": ["inputs", "output"],
+        },
+    },
+})
+
 # 需要用户确认的工具
-NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template"}
+NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files"}
 
 _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
@@ -1792,6 +1890,7 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "list_skills": tool_list_skills,
     "remember": tool_remember,
     "fill_template": tool_fill_template,
+    "merge_files": tool_merge_files,
     "history_search": tool_history_search,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,

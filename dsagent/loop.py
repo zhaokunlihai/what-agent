@@ -1261,7 +1261,7 @@ class Agent:
             for future in futures:
                 results.append(future.result())
         results.sort(key=lambda item: item[0])
-        lines = [f"并行完成 {len(tasks)} 个子任务："]
+        lines = [f"并行完成 {len(tasks)} 个子任务（各自写独立文件；如需合成一份，请用 merge_files 按顺序合并）："]
         for _, description, ok, answer, sub in results:
             self.total_prompt += sub.total_prompt
             self.total_completion += sub.total_completion
