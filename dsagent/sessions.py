@@ -239,46 +239,81 @@ def set_pinned(session_id: str, pinned: bool) -> bool:
 
 def search_sessions(
     keyword: str,
-    limit: int = 8,
-    max_sessions: int = 200,
+    limit: int = 10,
+    max_sessions: int = 500,
 ) -> list[dict[str, Any]]:
-    """在会话流水日志里搜关键词（供 /search 用）。"""
+    """在所有会话里搜关键词（标题 + jsonl 流水；老会话回退到 state json）。"""
     word = str(keyword or "").strip()
     if not word:
         return []
     lowered = word.lower()
-    results: list[dict[str, Any]] = []
     try:
-        files = sorted(
+        metas = list_metas(max(1, int(max_sessions)))
+    except OSError:
+        metas = []
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    ordered: list[str] = []
+    for meta in metas:
+        sid = str(meta.get("id") or "").strip()
+        if sid and sid not in meta_by_id:
+            meta_by_id[sid] = meta
+            ordered.append(sid)
+    # 兼容只有 .jsonl、没有 meta 的老会话（测试/历史数据）
+    try:
+        jsonl_files = sorted(
             SESSIONS_DIR.glob("session-*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
+            key=lambda item: item.stat().st_mtime,
             reverse=True,
         )[: max(1, int(max_sessions))]
     except OSError:
-        return []
-    for path in files:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        low = text.lower()
-        count = low.count(lowered)
+        jsonl_files = []
+    for path in jsonl_files:
+        sid = path.stem.replace("session-", "")
+        if sid and sid not in meta_by_id:
+            meta_by_id[sid] = {"id": sid}
+            ordered.append(sid)
+    results: list[dict[str, Any]] = []
+    for session_id in ordered[: max(1, int(max_sessions))]:
+        meta = meta_by_id.get(session_id, {})
+        title = str(meta.get("title") or "")
+        count = 0
+        snippet = ""
+        path = transcript_path(session_id)
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if text:
+                low = text.lower()
+                count = low.count(lowered)
+                if count:
+                    index = low.find(lowered)
+                    snippet = text[max(0, index - 60): index + 100].replace("\n", " ").strip()
         if not count:
+            state = load(session_id) or {}
+            messages = state.get("messages") or []
+            text = " ".join(
+                str(m.get("content") or "") for m in messages
+                if isinstance(m, dict) and isinstance(m.get("content"), str)
+            )
+            low = text.lower()
+            count = low.count(lowered)
+            if count:
+                index = low.find(lowered)
+                snippet = text[max(0, index - 60): index + 100].replace("\n", " ").strip()
+        title_hit = lowered in title.lower()
+        if not count and not title_hit:
             continue
-        index = low.find(lowered)
-        snippet = text[max(0, index - 60) : index + 100].replace("\n", " ").strip()
-        session_id = path.stem.removeprefix("session-")
-        results.append(
-            {
-                "id": session_id,
-                "path": str(path),
-                "count": count,
-                "snippet": snippet,
-                "updated_at": datetime.fromtimestamp(path.stat().st_mtime).strftime(
-                    "%Y-%m-%d %H:%M"
-                ),
-            }
-        )
+        results.append({
+            "id": session_id,
+            "title": title or session_id,
+            "path": str(path),
+            "count": count,
+            "title_hit": title_hit,
+            "snippet": snippet or title,
+            "updated_at": str(meta.get("updated_at") or "")[:16].replace("T", " "),
+        })
         if len(results) >= max(1, int(limit)):
             break
     return results

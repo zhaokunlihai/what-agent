@@ -1543,6 +1543,124 @@ PARALLEL_TASK_TOOL: dict[str, Any] = {
     },
 }
 
+_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+
+
+def _replace_placeholders(text: str, mapping: dict, missing: list[str]) -> str:
+    def sub(match):
+        key = match.group(1).strip()
+        if key in mapping:
+            return str(mapping[key])
+        if key not in missing:
+            missing.append(key)
+        return match.group(0)
+
+    return _PLACEHOLDER_RE.sub(sub, text)
+
+
+def _fill_docx(path: Path, mapping: dict, missing: list[str]) -> None:
+    import docx
+
+    document = docx.Document(str(path))
+
+    def walk(container) -> None:
+        for paragraph in getattr(container, "paragraphs", []):
+            if "{{" not in paragraph.text:
+                continue
+            if paragraph.runs:
+                combined = "".join(run.text for run in paragraph.runs)
+                new_text = _replace_placeholders(combined, mapping, missing)
+                if new_text != combined:
+                    paragraph.runs[0].text = new_text
+                    for run in paragraph.runs[1:]:
+                        run.text = ""
+            else:
+                paragraph.text = _replace_placeholders(paragraph.text, mapping, missing)
+        for table in getattr(container, "tables", []):
+            for row in table.rows:
+                for cell in row.cells:
+                    walk(cell)
+
+    walk(document)
+    for section in document.sections:
+        for part in (section.header, section.footer):
+            walk(part)
+    document.save(str(path))
+
+
+def _fill_xlsx(path: Path, mapping: dict, missing: list[str]) -> None:
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(str(path))
+    for sheet in workbook.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if not isinstance(cell.value, str) or "{{" not in cell.value:
+                    continue
+                exact = _PLACEHOLDER_RE.fullmatch(cell.value.strip())
+                if exact and exact.group(1).strip() in mapping:
+                    value = mapping[exact.group(1).strip()]
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        cell.value = value
+                        continue
+                cell.value = _replace_placeholders(cell.value, mapping, missing)
+    workbook.save(str(path))
+
+
+def tool_fill_template(ctx: ToolContext, template: str, output: str, data, overwrite: bool = False) -> str:
+    """用 JSON 数据填充 Word/Excel 模板里的 {{占位符}}，保留原样式，另存为新文件。"""
+    import json as _json
+    import shutil
+
+    tpl = ctx.resolve(str(template))
+    if not tpl.is_file():
+        raise ToolError(f"模板不存在：{template}")
+    suffix = tpl.suffix.lower()
+    if suffix not in (".docx", ".xlsx"):
+        raise ToolError("模板只支持 .docx 和 .xlsx")
+    raw = data
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                raw = _json.loads(text)
+            except _json.JSONDecodeError:
+                raise ToolError("data 不是合法 JSON")
+        else:
+            data_path = ctx.resolve(text)
+            if not data_path.is_file():
+                raise ToolError("data 需要是 JSON 对象或 JSON 文件路径")
+            raw = _json.loads(data_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ToolError("data 必须是 JSON 对象（键值对）")
+    out = ctx.resolve(str(output))
+    if out.suffix.lower() != suffix:
+        raise ToolError("输出文件后缀要和模板一致（.docx / .xlsx）")
+    if out.exists() and not overwrite:
+        raise ToolError(f"输出文件已存在：{output}（需要覆盖请传 overwrite=true）")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(tpl, out)
+    missing: list[str] = []
+    try:
+        if suffix == ".docx":
+            _fill_docx(out, raw, missing)
+        else:
+            _fill_xlsx(out, raw, missing)
+    except ImportError as exc:
+        raise ToolError(f"缺少依赖：{exc}")
+    try:
+        shown = out.relative_to(ctx.workspace)
+    except ValueError:
+        shown = out
+    replaced = sum(1 for key in raw if key not in missing)
+    lines = [f"已生成：{shown}", f"替换字段：{replaced}/{len(raw)} 个"]
+    if missing:
+        lines.append("未匹配占位符（保持原样）：" + "、".join(missing[:20]))
+    if suffix == ".xlsx":
+        lines.append("提示：openpyxl 保存可能丢失模板中的图片对象，正式使用前请核对。")
+    return "\n".join(lines)
+
+
 def tool_history_search(ctx: ToolContext, query: str, limit: int = 8) -> str:
     """在历史记录里按关键词找更早的细节（只读，不改状态）。"""
     from . import sessions as _sess
@@ -1580,8 +1698,30 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "fill_template",
+        "description": (
+            "用键值数据填充 Word(.docx)/Excel(.xlsx) 模板中的 {{占位符}}，保留模板样式，另存为新文件。"
+            "正式报告/台账优先用模板填充，比让模型自由生成 Word/Excel 稳定得多。"
+            "先用 read_office 查看模板里的占位符名字。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "template": {"type": "string", "description": "模板文件路径"},
+                "output": {"type": "string", "description": "输出文件路径（后缀与模板一致）"},
+                "data": {"type": "object", "description": "占位符键值对，如 {\"name\": \"张三\", \"amount\": 100}"},
+                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖，默认 false"},
+            },
+            "required": ["template", "output", "data"],
+        },
+    },
+})
+
 # 需要用户确认的工具
-NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell"}
+NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template"}
 
 _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
@@ -1594,6 +1734,7 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "load_skill": tool_load_skill,
     "list_skills": tool_list_skills,
     "remember": tool_remember,
+    "fill_template": tool_fill_template,
     "history_search": tool_history_search,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,

@@ -1059,7 +1059,7 @@ async function loadPanel(name) {
     } else if (name === 'search') {
       box.innerHTML = '<h2>搜索历史会话</h2>';
       const bar = el('div', 'toolbar');
-      const f = el('input', 'field'); f.placeholder = '关键词，例如 舆情'; f.style.flex = '1';
+      const f = el('input', 'field'); f.placeholder = '搜索所有会话（标题+内容），例如 舆情'; f.style.flex = '1';
       const btn = el('button', 'primary', '搜索');
       bar.appendChild(f); bar.appendChild(btn); box.appendChild(bar);
       const out = el('div'); box.appendChild(out);
@@ -1071,8 +1071,8 @@ async function loadPanel(name) {
         d.results.forEach(r => {
           const row = el('div', 'row');
           const left = el('div', 'left');
-          left.appendChild(el('div', 't', r.id + ' · ' + r.count + ' 处命中'));
-          left.appendChild(el('div', 'm', (r.updated_at || '') + '  ' + (r.snippet || '').slice(0, 120)));
+          left.appendChild(el('div', 't', (r.title || r.id) + ' · ' + (r.count || 0) + ' 处命中' + (r.title_hit ? '（标题命中）' : '')));
+          left.appendChild(el('div', 'm', (r.updated_at || '') + ' · ' + r.id + '  ' + (r.snippet || '').slice(0, 120)));
           row.appendChild(left);
           row.onclick = async () => {
             const res = await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: r.id})});
