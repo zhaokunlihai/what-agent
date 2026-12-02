@@ -91,6 +91,11 @@ def sync(token_value: str) -> str:
         head = req(client, "GET", f"{base}/git/ref/heads/main")
         head.raise_for_status()
         parent = head.json()["object"]["sha"]
+        # 今天已经同步过就跳过（避免 Windows 任务和 Agent 任务重复提交）
+        latest = req(client, "GET", f"{base}/commits/main").json()
+        latest_date = (latest.get("commit", {}).get("author", {}).get("date") or "")[:10]
+        if latest_date == dt.date.today().isoformat():
+            return f"今天已同步过（远端 {latest.get('sha', '')[:10]}），跳过"
 
         def upload(path: str):
             data = (ROOT / path).read_bytes()
