@@ -85,6 +85,8 @@ class ToolContext:
         self.todos: list[dict[str, str]] = []
         # 当前会话（history_search 用；由主循环每轮注入）
         self.session_id: str = ""
+        # 当前轮的取消事件（停止时用于终止子进程）
+        self.cancel_event = None
 
     def resolve(self, raw: str) -> Path:
         p = Path(raw).expanduser()
@@ -1191,24 +1193,60 @@ def tool_run_shell(ctx: ToolContext, command: str, timeout: int = 120) -> str:
         ]
     else:
         argv = ["bash", "-lc", command]
+    def kill_tree(pid: int) -> None:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                               capture_output=True, check=False)
+            else:
+                import signal
+
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            pass
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=str(ctx.workspace),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             env=env,
+            start_new_session=(os.name != "nt"),
         )
-    except subprocess.TimeoutExpired:
-        raise ToolError(f"命令执行超过 {timeout} 秒被终止：{command}")
     except FileNotFoundError as e:
         raise ToolError(f"找不到 Shell：{e}")
-    out = proc.stdout or ""
-    if proc.stderr:
-        out += ("\n" if out else "") + "[stderr]\n" + proc.stderr
+
+    started = time.monotonic()
+    cancelled = False
+    out = err = ""
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        cancel_event = getattr(ctx, "cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            kill_tree(proc.pid or 0)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            break
+        if time.monotonic() - started > timeout:
+            kill_tree(proc.pid or 0)
+            raise ToolError(f"命令执行超过 {timeout} 秒被终止：{command}")
+    out = out or ""
+    err = err or ""
+    if err:
+        out += ("\n" if out else "") + "[stderr]\n" + err
+    if cancelled:
+        out = "[已停止] 用户停止任务，命令及其子进程已被终止。\n" + out
     limit = ctx.cfg.max_tool_output
     if len(out) > limit:
         half = limit // 2

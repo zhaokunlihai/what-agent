@@ -481,6 +481,7 @@ class Agent:
         self._refresh_context()
         self.messages[0]["content"] = self._system_prompt()
         self.ctx.session_id = self.session_id
+        self.ctx.cancel_event = self.cancel_event
         self._tool_cache.clear()
         # 上一轮清单已全部完成 → 新任务重新开始记
         if self.ctx.todos and all(item.get("status") == "completed" for item in self.ctx.todos):

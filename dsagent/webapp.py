@@ -178,6 +178,9 @@ class AppState:
         self.init_extras()
         self.tabs: dict[str, TabState] = {}
         self.background: dict[str, TabState] = {}
+        self.background_history: list[dict] = []
+        self.notifications: list[dict] = []
+        self.notification_seq = 0
         self.capabilities: dict = {}
         self.model_health: dict = {"ok": None, "latency_ms": None, "checked_at": 0, "error": ""}
         threading.Thread(target=self._detect_caps, daemon=True).start()
@@ -292,6 +295,9 @@ class TabState:
         self.active = False
         self.last_answer = ""
         self.anchors: list[dict] = []
+        self.started_at: float = 0.0
+        self.finished_at: float = 0.0
+        self.last_error = ""
 
     def record_event(self, item: dict) -> None:
         entry = {"i": len(self.events), **item}
@@ -1469,6 +1475,9 @@ async def api_tab_chat(request: Request) -> StreamingResponse | JSONResponse:
 
     tab.events = []
     tab.active = True
+    tab.started_at = time.time()
+    tab.finished_at = 0.0
+    tab.last_error = ""
     tab.agent.cancel_event.clear()
     sink: queue.Queue = queue.Queue()
     tab.agent.ui = WebUI(sink, recorder=tab.record_event)
@@ -1485,10 +1494,39 @@ async def api_tab_chat(request: Request) -> StreamingResponse | JSONResponse:
             tab.last_answer = answer or ""
             push({"type": "done", "answer": answer})
         except Exception as exc:  # noqa: BLE001
+            tab.last_error = f"{type(exc).__name__}: {exc}"[:300]
             push({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
             push({"type": "done", "answer": ""})
         finally:
             tab.active = False
+            tab.finished_at = time.time()
+            try:
+                key = next((k for k, v in state.background.items() if v is tab), "")
+                if key:
+                    info = sess.load(tab.agent.session_id) or {}
+                    title = str(info.get("title") or tab.agent.session_id)
+                    record = {
+                        "key": key,
+                        "session_id": tab.agent.session_id,
+                        "title": title,
+                        "ok": not tab.last_error,
+                        "error": tab.last_error,
+                        "finished_at": tab.finished_at,
+                        "elapsed": round(tab.finished_at - (tab.started_at or tab.finished_at), 1),
+                    }
+                    state.background_history.insert(0, record)
+                    state.background_history = state.background_history[:20]
+                    state.notification_seq += 1
+                    state.notifications.insert(0, {
+                        "id": state.notification_seq,
+                        "type": "background_done",
+                        "text": ("后台任务完成：" if not tab.last_error else "后台任务失败：") + title,
+                        "session_id": tab.agent.session_id,
+                        "ok": not tab.last_error,
+                    })
+                    state.notifications = state.notifications[:30]
+            except Exception:  # noqa: BLE001
+                pass
             tab.lock.release()
             sink.put(None)
 
@@ -1973,12 +2011,57 @@ async def api_open_folder(request: Request) -> JSONResponse:
 
 async def api_tab_background(request: Request) -> JSONResponse:
     state = get_state()
+    try:
+        metas = {str(m.get("id")): m for m in sess.list_metas(200)}
+    except Exception:  # noqa: BLE001
+        metas = {}
     items = []
+    now = time.time()
     for key, tab in list(state.background.items()):
-        items.append({"key": key, "session_id": tab.agent.session_id,
-                      "active": bool(tab.active)})
+        session_id = tab.agent.session_id
+        meta = metas.get(session_id, {})
+        start = tab.started_at or now
+        end = tab.finished_at or now
+        items.append({
+            "key": key,
+            "session_id": session_id,
+            "title": str(meta.get("title") or session_id),
+            "active": bool(tab.active),
+            "started_at": start,
+            "elapsed": round(max(0.0, end - start), 1),
+            "events": len(tab.events),
+            "error": tab.last_error,
+        })
     return JSONResponse({"ok": True, "items": items,
+                         "history": state.background_history[:10],
+                         "notification_seq": state.notification_seq,
                          "active": sum(1 for x in items if x["active"])})
+
+
+async def api_tab_background_stop(request: Request) -> JSONResponse:
+    state = get_state()
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    key = str(body.get("key") or "").strip()
+    tab = state.background.get(key)
+    if tab is None:
+        return JSONResponse({"ok": False, "error": "找不到这个后台任务"}, status_code=404)
+    if not tab.active:
+        return JSONResponse({"ok": True, "already_finished": True})
+    tab.agent.cancel_event.set()
+    return JSONResponse({"ok": True, "key": key})
+
+
+async def api_notifications(request: Request) -> JSONResponse:
+    state = get_state()
+    try:
+        after = int(request.query_params.get("after") or 0)
+    except ValueError:
+        after = 0
+    items = [n for n in state.notifications if int(n.get("id") or 0) > after]
+    return JSONResponse({"ok": True, "items": items, "last": state.notification_seq})
 
 
 
@@ -2030,6 +2113,8 @@ routes = [
     Route("/api/tab/messages", api_tab_messages),
     Route("/api/tab/status", api_tab_status),
     Route("/api/tab/background", api_tab_background),
+    Route("/api/tab/background/stop", api_tab_background_stop, methods=["POST"]),
+    Route("/api/notifications", api_notifications),
     Route("/api/tab/events", api_tab_events),
     Route("/api/tab/stop", api_tab_stop, methods=["POST"]),
     Route("/api/tab/export", api_tab_export),

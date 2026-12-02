@@ -374,6 +374,29 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .card .k{font-size:14.5px}
   .card .d{font-size:12.8px}
   .composer-actions .status{font-size:12.5px}
+
+/* 任务面板 / 通知 / 图片放大 / 复制表格 */
+.chip.bg-active{background:#1f3a5f; color:#cfe6ff; border-color:#2f5f96; cursor:pointer}
+.toast{position:fixed; right:18px; bottom:18px; z-index:80; display:flex; flex-direction:column; gap:8px}
+.toast .item{background:var(--card); border:1px solid var(--line2); color:var(--text);
+  padding:10px 14px; border-radius:10px; box-shadow:0 10px 28px rgba(0,0,0,.35);
+  font-size:12.5px; cursor:pointer; max-width:360px}
+.toast .item:hover{border-color:var(--accent)}
+.img-attach{cursor:zoom-in}
+.lightbox{position:fixed; inset:0; z-index:90; background:rgba(0,0,0,.82); display:flex;
+  align-items:center; justify-content:center; padding:24px}
+.lightbox.hidden{display:none}
+.lightbox img{max-width:94vw; max-height:90vh; border-radius:8px; box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.lightbox .tip{position:absolute; bottom:18px; color:#ddd; font-size:12px}
+.copy-table{font-size:10.5px; margin:4px 6px 10px 0; padding:1px 8px; border-radius:6px;
+  border:1px solid var(--line2); background:var(--bg2); color:var(--text); cursor:pointer}
+.copy-table:hover{border-color:var(--accent)}
+.bg-row{display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--line);
+  border-radius:8px; margin:6px 0; background:var(--bg2)}
+.bg-row .grow{flex:1; min-width:0}
+.bg-row .t{font-size:12.5px; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.bg-row .m{font-size:11px; color:var(--muted)}
+.bg-row button{font-size:11px; padding:2px 8px}
 </style>
 </head>
 <body class="light">
@@ -406,9 +429,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="chip" id="modelChip">模型</span>
         <span class="chip" id="ctxChip">上下文</span>
         <span class="chip" id="sessionChip">会话</span>
+        <span class="chip" id="bgChip" title="后台任务 / 并行子任务">🛠 任务 0</span>
       </div>
       <span class="spacer"></span>
-      <button class="ghost hidden" id="btnStop">⏹ 停止</button>
+      <button class="ghost hidden" id="btnStop" title="停止当前任务，并终止正在运行的命令/子进程">⏹ 停止（终止命令）</button>
       <button class="ghost" id="btnExport">⬇ 导出</button>
       <button class="ghost" id="btnTheme">🌙</button>
       <button class="ghost" id="btnCompact">压缩</button>
@@ -507,6 +531,8 @@ const LS_DRAFT = 'ds-draft-';
 let currentSession = '';
 let lastPayload = null;
 let streamEpoch = 0;
+let subagentTasks = [];
+let notifySeq = 0;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const thread = $('thread');
 const logEl = $('log');
@@ -606,9 +632,33 @@ function addTool(turn, ok, name, args, preview) {
 }
 function addImage(turn, src) {
   const img = el('img', 'img-attach'); img.src = src;
+  img.onclick = () => openLightbox(src);
   turn.msg.appendChild(img);
   scrollBottom();
 }
+function openLightbox(src) {
+  let box = document.getElementById('lightbox');
+  if (!box) {
+    box = el('div', 'lightbox hidden'); box.id = 'lightbox';
+    const img = el('img'); img.id = 'lightboxImg';
+    const tip = el('div', 'tip', '点击任意位置或按 Esc 关闭');
+    box.appendChild(img); box.appendChild(tip);
+    box.onclick = () => box.classList.add('hidden');
+    document.body.appendChild(box);
+  }
+  document.getElementById('lightboxImg').src = src;
+  box.classList.remove('hidden');
+}
+document.addEventListener('click', (e) => {
+  const img = e.target.closest && e.target.closest('#thread img.img-attach, #thread img');
+  if (img && img.src) openLightbox(img.src);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const box = document.getElementById('lightbox');
+    if (box) box.classList.add('hidden');
+  }
+});
 function scrollBottom() { logEl.scrollTop = logEl.scrollHeight; }
 let pendingSend = null;
 function flushPending() {
@@ -637,10 +687,23 @@ function applyEvent(ev, turn, state) {
   else if (ev.type === 'tool_result') addTool(turn, ev.ok, ev.ok ? '结果' : '失败', '', ev.preview || '');
   else if (ev.type === 'image') addImage(turn, ev.data_url);
   else if (ev.type === 'subagent_start') {
+    const desc = ev.description || '子任务';
+    if (desc.startsWith('并行：')) {
+      desc.slice(3).split(/[\/、]/).map(x => x.trim()).filter(Boolean).forEach(name => {
+        subagentTasks.push({description: name, status: 'running', start: Date.now()});
+      });
+    } else {
+      subagentTasks.push({description: desc, status: 'running', start: Date.now()});
+    }
     const sub = el('div', 'tool subagent');
-    sub.textContent = '🤖 子 agent 启动：' + (ev.description || '子任务') + '（层级 ' + (ev.depth || 1) + '）';
+    sub.textContent = '🤖 子 agent 启动：' + desc + '（层级 ' + (ev.depth || 1) + '）';
     turn.msg.appendChild(sub);
   } else if (ev.type === 'subagent_end') {
+    const item = subagentTasks.find(x => x.description === ev.description && x.status === 'running');
+    if (item) {
+      item.status = 'done'; item.prompt = ev.prompt || 0; item.completion = ev.completion || 0;
+      item.elapsed = ((Date.now() - item.start) / 1000).toFixed(1);
+    }
     const sub = el('div', 'tool subagent ok');
     sub.textContent = '✅ 子 agent 完成：' + (ev.description || '子任务') + '（' + (ev.prompt || 0) + ' in / ' + (ev.completion || 0) + ' out）';
     turn.msg.appendChild(sub);
@@ -675,6 +738,7 @@ async function runChat(payload, userLabel) {
   setBusy(true);
   try { localStorage.removeItem(LS_DRAFT + (currentSession || 'default')); } catch (e) {}
   const state = {answer: '', done: false};
+  subagentTasks = [];
   const myEpoch = streamEpoch;
   try {
     const resp = await fetch('/api/tab/chat', {
@@ -1020,8 +1084,10 @@ async function loadHistory(sessionId) {
 }
 
 /* ---------------- 视图切换 ---------------- */
-const views = {chat: '对话', stats: '统计', search: '搜索', memory: '记忆', skills: '技能', audit: '审计', batch: '批量', queue: '队列', templates: '模板', docs: '资料', results: '结果', schedule: '定时', archive: '归档', files: '文件', prompt: '提示词'};
+const views = {chat: '对话', stats: '统计', search: '搜索', memory: '记忆', skills: '技能', audit: '审计', batch: '批量', queue: '队列', templates: '模板', docs: '资料', results: '结果', schedule: '定时', archive: '归档', files: '文件', prompt: '提示词', background: '任务面板'};
+let panelTimer = null;
 function switchView(name) {
+  if (panelTimer) { clearTimeout(panelTimer); panelTimer = null; }
   document.querySelectorAll('#sideNav button').forEach(b => b.classList.toggle('active', b.dataset.view === name));
   $('viewTitle').textContent = views[name] || name;
   $('chatView').classList.toggle('hidden', name !== 'chat');
@@ -1034,6 +1100,9 @@ function switchView(name) {
 document.querySelectorAll('#sideNav button').forEach(b => b.onclick = () => switchView(b.dataset.view));
 document.querySelectorAll('.card').forEach(c => c.onclick = () => { switchView('chat'); input.value = c.dataset.q; autoResize(); input.focus(); });
 $('menuBtn').onclick = () => $('sidebar').classList.toggle('open');
+$('bgChip').onclick = () => switchView('background');
+setInterval(pollTasks, 5000);
+setTimeout(pollTasks, 800);
 
 async function loadPanel(name) {
   const box = $('panelBody');
@@ -1283,7 +1352,7 @@ $('mApply').onclick = async () => {
 
 /* ---------------- 停止 / 导出 / 复制 ---------------- */
 $('btnStop').onclick = async () => {
-  statusEl.textContent = '已请求停止：当前工具/命令执行完才生效（长命令可能要等几秒）';
+  statusEl.textContent = '已请求停止：正在终止当前命令及其子进程…';
   await fetch('/api/tab/stop', {method:'POST'});
 };
 $('btnExport').onclick = async () => {
@@ -1363,14 +1432,14 @@ async function resumeActive() {
 /* ================================================================
    v24：扩展功能
    ================================================================ */
-const EXTRA_VIEWS = ['queue', 'templates', 'docs', 'results', 'schedule', 'archive', 'files', 'prompt', 'sessions'];
+const EXTRA_VIEWS = ['queue', 'templates', 'docs', 'results', 'schedule', 'archive', 'files', 'prompt', 'sessions', 'background'];
 
 /* 扩展导航按钮 */
 (function addExtraNav() {
   const nav = $('sideNav');
   const items = [
     ['queue', '🧵 队列'], ['templates', '📋 模板'], ['docs', '📚 资料'],
-    ['results', '🗂 结果'], ['schedule', '⏰ 定时'], ['archive', '🗄 归档'], ['files', '📄 文件'], ['prompt', '📝 提示词'], ['sessions', '🗂 全部会话'],
+    ['results', '🗂 结果'], ['schedule', '⏰ 定时'], ['archive', '🗄 归档'], ['files', '📄 文件'], ['prompt', '📝 提示词'], ['sessions', '🗂 全部会话'], ['background', '🛠 任务面板'],
   ];
   items.forEach(([view, label]) => {
     const b = el('button', '', label);
@@ -1562,6 +1631,7 @@ async function loadExtraPanel(name) {
     if (name === 'files') return filesPanel(box);
     if (name === 'prompt') return promptPanel(box);
     if (name === 'sessions') return sessionsPanel(box);
+    if (name === 'background') return backgroundPanel(box);
   } catch (e) { box.innerHTML = '<h2>加载失败</h2><pre class="box">' + escapeHtml(String(e)) + '</pre>'; }
 }
 
@@ -1973,6 +2043,33 @@ function decorateTables(bubble) {
   bubble.querySelectorAll('table').forEach(table => {
     if (table.dataset.save === '1') return;
     table.dataset.save = '1';
+    const copyBtn = el('button', 'copy-table', '⧉ 复制表格（可直接粘贴 Excel）');
+    copyBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const rows = [...table.querySelectorAll('tr')].map(tr =>
+        [...tr.querySelectorAll('th,td')].map(td => td.innerText.replace(/\s+/g, ' ').trim()));
+      const tsv = rows.map(r => r.join('\t')).join('\n');
+      try {
+        if (navigator.clipboard && window.ClipboardItem) {
+          const html = table.outerHTML;
+          await navigator.clipboard.write([new ClipboardItem({
+            'text/plain': new Blob([tsv], {type: 'text/plain'}),
+            'text/html': new Blob([html], {type: 'text/html'}),
+          })]);
+        } else if (navigator.clipboard) {
+          await navigator.clipboard.writeText(tsv);
+        } else {
+          throw new Error('no clipboard');
+        }
+        statusEl.textContent = '表格已复制，可直接粘贴到 Excel';
+      } catch (err) {
+        const ta = el('textarea'); ta.value = tsv; document.body.appendChild(ta);
+        ta.select(); try { document.execCommand('copy'); statusEl.textContent = '表格已复制（TSV）'; }
+        catch (e2) { statusEl.textContent = '复制失败，请手动选择表格'; }
+        ta.remove();
+      }
+    };
+    table.parentNode.insertBefore(copyBtn, table.nextSibling);
     const btn = el('button', 'table-save', '存为表格文件');
     btn.onclick = async (e) => {
       e.stopPropagation();
@@ -1986,6 +2083,89 @@ function decorateTables(bubble) {
     };
     table.parentNode.insertBefore(btn, table.nextSibling);
   });
+}
+
+
+async function backgroundPanel(box) {
+  const render = async () => {
+    const d = await (await fetch('/api/tab/background')).json();
+    box.innerHTML = '<h2>任务面板</h2>';
+    const active = (d.items || []).filter(x => x.active);
+    const done = (d.history || []);
+    box.appendChild(el('h3', '', '后台任务（切换会话后继续跑）'));
+    if (!active.length && !done.length) box.appendChild(el('div', 'muted', '没有后台任务'));
+    [...active, ...done].slice(0, 12).forEach(item => {
+      const row = el('div', 'bg-row');
+      const left = el('div', 'grow');
+      left.appendChild(el('div', 't', (item.title || item.session_id)));
+      const state = item.active ? '运行中 · 已 ' + item.elapsed + 's' : ('已结束' + (item.error ? ' · 失败：' + item.error.slice(0, 60) : '') + ' · ' + (item.elapsed || 0) + 's');
+      left.appendChild(el('div', 'm', state + ' · ' + item.session_id));
+      row.appendChild(left);
+      const open = el('button', 'ghost', '查看');
+      open.onclick = async () => {
+        const r = await (await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: item.session_id})})).json();
+        switchView('chat');
+        if (r.ok) { await loadHistory(item.session_id); loadInfo(); }
+        else statusEl.textContent = '打开失败：' + (r.error || '');
+      };
+      row.appendChild(open);
+      if (item.active && item.key) {
+        const stop = el('button', 'ghost danger', '停止');
+        stop.onclick = async () => {
+          await fetch('/api/tab/background/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({key: item.key})});
+          statusEl.textContent = '已请求停止后台任务…';
+        };
+        row.appendChild(stop);
+      }
+      box.appendChild(row);
+    });
+    box.appendChild(el('h3', '', '并行子任务（本轮）'));
+    if (!subagentTasks.length) box.appendChild(el('div', 'muted', '本轮没有子任务'));
+    subagentTasks.forEach(task => {
+      const row = el('div', 'bg-row');
+      const left = el('div', 'grow');
+      left.appendChild(el('div', 't', task.description));
+      const mark = task.status === 'done' ? '✅ 完成' : (task.status === 'failed' ? '❌ 失败' : '⏳ 运行中');
+      const extra = task.status === 'done' ? ' · ' + task.elapsed + 's · ' + (task.prompt || 0) + ' in / ' + (task.completion || 0) + ' out' : '';
+      left.appendChild(el('div', 'm', mark + extra));
+      row.appendChild(left);
+      box.appendChild(row);
+    });
+    box.appendChild(el('div', 'muted', '每 3 秒自动刷新'));
+    panelTimer = setTimeout(() => { if (!$('panelView').classList.contains('hidden')) render(); }, 3000);
+  };
+  await render();
+}
+
+function toast(text, sessionId) {
+  let box = document.getElementById('toastBox');
+  if (!box) { box = el('div', 'toast'); box.id = 'toastBox'; document.body.appendChild(box); }
+  const item = el('div', 'item', text);
+  if (sessionId) item.onclick = async () => {
+    const r = await (await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: sessionId})})).json();
+    switchView('chat');
+    if (r.ok) { await loadHistory(sessionId); loadInfo(); }
+    item.remove();
+  };
+  box.appendChild(item);
+  setTimeout(() => item.remove(), 9000);
+}
+
+async function pollTasks() {
+  try {
+    const d = await (await fetch('/api/tab/background')).json();
+    const active = d.active || 0;
+    const chip = document.getElementById('bgChip');
+    if (chip) {
+      chip.textContent = '🛠 任务 ' + (active + subagentTasks.filter(x => x.status === 'running').length);
+      chip.classList.toggle('bg-active', active > 0);
+    }
+    const n = await (await fetch('/api/notifications?after=' + notifySeq)).json();
+    (n.items || []).forEach(item => {
+      notifySeq = Math.max(notifySeq, item.id || 0);
+      toast(item.text || '后台任务完成', item.session_id);
+    });
+  } catch (e) {}
 }
 
 function addSuggestions(turn, bubble, answer) {
