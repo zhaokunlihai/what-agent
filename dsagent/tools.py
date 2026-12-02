@@ -1195,6 +1195,19 @@ def tool_run_shell(ctx: ToolContext, command: str, timeout: int = 120) -> str:
         argv = ["bash", "-lc", command]
     def kill_tree(pid: int) -> None:
         try:
+            import psutil
+
+            parent = psutil.Process(pid)
+            for child in parent.children(recursive=True):
+                try:
+                    child.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            parent.kill()
+            return
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
                                capture_output=True, check=False)
@@ -1681,6 +1694,141 @@ def _fill_xlsx(path: Path, mapping: dict, missing: list[str]) -> None:
     workbook.save(str(path))
 
 
+def _parse_page_list(spec: str, total: int) -> list[int]:
+    text = str(spec or "all").strip().lower()
+    if text in ("", "all", "*"):
+        return list(range(1, total + 1))
+    pages: list[int] = []
+    for part in text.replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            try:
+                start, end = part.split("-", 1)
+                pages.extend(range(int(start), int(end) + 1))
+            except ValueError:
+                continue
+        elif part.isdigit():
+            pages.append(int(part))
+    return [page for page in pages if 1 <= page <= total]
+
+
+def tool_pdf_tables(ctx: ToolContext, path: str, pages: str = "all",
+                    output: str = "", max_tables: int = 30) -> str:
+    """用 pdfplumber 抽取 PDF 里的表格，输出 Markdown 预览并可另存 Excel。"""
+    import pdfplumber
+
+    source = ctx.resolve_read(path)
+    if not source.is_file():
+        raise ToolError(f"文件不存在：{path}")
+    try:
+        pdf = pdfplumber.open(str(source))
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(f"打开 PDF 失败：{type(exc).__name__}: {exc}")
+    try:
+        selected = _parse_page_list(pages, len(pdf.pages))
+        tables = []
+        for page_no in selected:
+            try:
+                page = pdf.pages[page_no - 1]
+                for table in page.extract_tables():
+                    if not table:
+                        continue
+                    rows = [[(cell or "").strip() for cell in row] for row in table]
+                    if not any(any(cell for cell in row) for row in rows):
+                        continue
+                    tables.append({"page": page_no, "rows": rows})
+                    if len(tables) >= max_tables:
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+            if len(tables) >= max_tables:
+                break
+    finally:
+        pdf.close()
+    if not tables:
+        return "没有识别到表格。可能是扫描件（用 read_pdf 渲染成图片让多模态模型看），或页面没有表格线。"
+
+    lines = [f"# PDF 表格：共识别 {len(tables)} 个表（页码：" +
+             "、".join(str(t["page"]) for t in tables[:20]) + "）", ""]
+    for index, table in enumerate(tables[:3], 1):
+        rows = table["rows"]
+        header = rows[0] if rows else []
+        lines.append(f"## 第 {index} 个表（第 {table['page']} 页，{len(rows)} 行 × {len(header)} 列）")
+        if header:
+            lines.append("| " + " | ".join(header) + " |")
+            lines.append("|" + "|".join([" --- "] * len(header)) + "|")
+            for row in rows[1:6]:
+                lines.append("| " + " | ".join(row) + " |")
+            if len(rows) > 6:
+                lines.append(f"（其余 {len(rows) - 6} 行省略，已写入 Excel）")
+        lines.append("")
+
+    if output:
+        out = ctx.resolve(output)
+    else:
+        out = ctx.workspace / "output" / "pdf_tables" / (source.stem + "_表格.xlsx")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    workbook.remove(workbook.active)
+    for index, table in enumerate(tables, 1):
+        sheet = workbook.create_sheet(title=f"表{index}_P{table['page']}"[:31])
+        for row in table["rows"]:
+            sheet.append(row)
+    workbook.save(str(out))
+    try:
+        shown = out.relative_to(ctx.workspace)
+    except ValueError:
+        shown = out
+    lines.append(f"已保存 Excel：{shown}（共 {len(tables)} 个表）")
+    return "\n".join(lines)
+
+
+def tool_pdf_merge(ctx: ToolContext, inputs, output: str, overwrite: bool = False) -> str:
+    """合并多个 PDF 为一个（pypdf）。"""
+    from pypdf import PdfReader, PdfWriter
+
+    if isinstance(inputs, str):
+        items = [x.strip() for x in re.split(r"[,;，；\n]", inputs) if x.strip()]
+    elif isinstance(inputs, list):
+        items = [str(x).strip() for x in inputs if str(x).strip()]
+    else:
+        raise ToolError("inputs 必须是 PDF 路径数组或逗号分隔字符串")
+    if len(items) < 2:
+        raise ToolError("合并 PDF 至少需要 2 个文件")
+    sources = []
+    for item in items:
+        path = ctx.resolve_read(item)
+        if not path.is_file():
+            raise ToolError(f"文件不存在：{item}")
+        if path.suffix.lower() != ".pdf":
+            raise ToolError(f"不是 PDF：{item}")
+        sources.append(path)
+    out = ctx.resolve(str(output))
+    if out.suffix.lower() != ".pdf":
+        raise ToolError("输出文件后缀必须是 .pdf")
+    if out.exists() and not overwrite:
+        raise ToolError(f"输出文件已存在：{output}（需要覆盖请传 overwrite=true）")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    writer = PdfWriter()
+    total_pages = 0
+    for path in sources:
+        reader = PdfReader(str(path))
+        for page in reader.pages:
+            writer.add_page(page)
+        total_pages += len(reader.pages)
+    with out.open("wb") as handle:
+        writer.write(handle)
+    try:
+        shown = out.relative_to(ctx.workspace)
+    except ValueError:
+        shown = out
+    return f"已合并 {len(sources)} 个 PDF（{total_pages} 页）：{shown}"
+
+
 def tool_merge_files(ctx: ToolContext, inputs, output: str, with_headers: bool = True,
                      overwrite: bool = False) -> str:
     """按给定顺序把多个文件合并成一个（md/txt 直接拼接；docx 保留内容与格式）。"""
@@ -1727,26 +1875,46 @@ def tool_merge_files(ctx: ToolContext, inputs, output: str, with_headers: bool =
         from copy import deepcopy
         from docx.oxml.ns import qn
 
-        shutil.copyfile(sources[0], out)
-        target = docx.Document(str(out))
-        body = target.element.body
-        sect_pr = body.find(qn("w:sectPr"))
-        for path in sources[1:]:
-            source = docx.Document(str(path))
-            source_body = source.element.body
+        composed = False
+        try:
+            from docxcompose.composer import Composer
+
+            master = docx.Document(str(sources[0]))
             if with_headers:
-                heading = target.add_paragraph()
-                run = heading.add_run(f"## {path.stem}")
-                run.bold = True
-            for child in list(source_body):
-                if child.tag == qn("w:sectPr"):
-                    continue
-                clone = deepcopy(child)
-                if sect_pr is not None:
-                    sect_pr.addprevious(clone)
-                else:
-                    body.append(clone)
-        target.save(str(out))
+                heading = master.add_paragraph()
+                heading.add_run("## " + sources[0].stem).bold = True
+            composer = Composer(master)
+            for path in sources[1:]:
+                part = docx.Document(str(path))
+                if with_headers:
+                    head = part.add_paragraph()
+                    head.add_run("## " + path.stem).bold = True
+                composer.append(part)
+            composer.save(str(out))
+            composed = True
+        except Exception:  # noqa: BLE001 - 没有 docxcompose 或合并失败时退回手工复制
+            composed = False
+        if not composed:
+            shutil.copyfile(sources[0], out)
+            target = docx.Document(str(out))
+            body = target.element.body
+            sect_pr = body.find(qn("w:sectPr"))
+            for path in sources[1:]:
+                source = docx.Document(str(path))
+                source_body = source.element.body
+                if with_headers:
+                    heading = target.add_paragraph()
+                    run = heading.add_run(f"## {path.stem}")
+                    run.bold = True
+                for child in list(source_body):
+                    if child.tag == qn("w:sectPr"):
+                        continue
+                    clone = deepcopy(child)
+                    if sect_pr is not None:
+                        sect_pr.addprevious(clone)
+                    else:
+                        body.append(clone)
+            target.save(str(out))
 
     try:
         shown = out.relative_to(ctx.workspace)
@@ -1912,8 +2080,47 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "pdf_tables",
+        "description": (
+            "抽取 PDF 里的表格（pdfplumber）。适合有表格线的研报/清单/台账；"
+            "返回 Markdown 预览并另存 Excel。扫描件没有文字层，请改用 read_pdf 渲染给多模态模型。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "PDF 文件路径"},
+                "pages": {"type": "string", "description": "页码范围，all/1-3/1,3,5"},
+                "output": {"type": "string", "description": "输出 Excel 路径（可选，默认 output/pdf_tables/）"},
+                "max_tables": {"type": "integer", "description": "最多抽几个表，默认 30"},
+            },
+            "required": ["path"],
+        },
+    },
+})
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "pdf_merge",
+        "description": "把多个 PDF 按顺序合并成一个 PDF。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "inputs": {"type": "array", "items": {"type": "string"},
+                           "description": "要合并的 PDF 路径（按顺序）"},
+                "output": {"type": "string", "description": "输出 PDF 路径"},
+                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖"},
+            },
+            "required": ["inputs", "output"],
+        },
+    },
+})
+
 # 需要用户确认的工具
-NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files"}
+NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files", "pdf_tables", "pdf_merge"}
 
 _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
@@ -1929,6 +2136,8 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "remember": tool_remember,
     "fill_template": tool_fill_template,
     "merge_files": tool_merge_files,
+    "pdf_tables": tool_pdf_tables,
+    "pdf_merge": tool_pdf_merge,
     "history_search": tool_history_search,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
