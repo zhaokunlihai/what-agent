@@ -636,6 +636,15 @@ function applyEvent(ev, turn, state) {
   } else if (ev.type === 'tool_start') addTool(turn, true, '⚙ ' + ev.name, ev.args || '', '');
   else if (ev.type === 'tool_result') addTool(turn, ev.ok, ev.ok ? '结果' : '失败', '', ev.preview || '');
   else if (ev.type === 'image') addImage(turn, ev.data_url);
+  else if (ev.type === 'subagent_start') {
+    const sub = el('div', 'tool subagent');
+    sub.textContent = '🤖 子 agent 启动：' + (ev.description || '子任务') + '（层级 ' + (ev.depth || 1) + '）';
+    turn.msg.appendChild(sub);
+  } else if (ev.type === 'subagent_end') {
+    const sub = el('div', 'tool subagent ok');
+    sub.textContent = '✅ 子 agent 完成：' + (ev.description || '子任务') + '（' + (ev.prompt || 0) + ' in / ' + (ev.completion || 0) + ' out）';
+    turn.msg.appendChild(sub);
+  }
   else if (ev.type === 'warn') statusEl.textContent = ev.text || '';
   else if (ev.type === 'info') {
     const d = el('div', 'tool');
