@@ -1120,7 +1120,7 @@ class Agent:
             return idx, (ok, output)
 
         results: dict[int, tuple[bool, str]] = {}
-        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
             for idx, outcome in pool.map(work, targets):
                 results[idx] = outcome
         return results

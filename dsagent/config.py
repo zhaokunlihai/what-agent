@@ -103,7 +103,7 @@ class Config:
     # 高级：额外请求体（JSON），用于适配不同 OpenAI 兼容服务器
     extra_body: dict[str, Any] = field(default_factory=dict)
     max_tool_output: int = 20000
-    max_subagent_depth: int = 1
+    max_subagent_depth: int = 6
     read_chunk_lines: int = 300
     read_large_lines: int = 500
     compact_enabled: bool = True
@@ -256,7 +256,7 @@ def load_config(
         enable_thinking=enable_thinking,
         extra_body=merged_extra,
         max_tool_output=_env_int("DSAGENT_MAX_TOOL_OUTPUT", 20000, 1000),
-        max_subagent_depth=_env_int("DSAGENT_MAX_SUBAGENT_DEPTH", 1, 0, 3),
+        max_subagent_depth=_env_int("DSAGENT_MAX_SUBAGENT_DEPTH", 6, 0, 6),
         read_chunk_lines=_env_int("DSAGENT_READ_CHUNK_LINES", 300, 20, 800),
         read_large_lines=_env_int("DSAGENT_READ_LARGE_LINES", 500, 100, 5000),
         compact_enabled=compact_enabled and os.getenv("DSAGENT_NO_COMPACT", "").lower() not in ("1", "true", "yes"),
