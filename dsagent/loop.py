@@ -45,6 +45,7 @@ from .skills import (
 )
 from .tools import (
     NEEDS_APPROVAL,
+    PARALLEL_TASK_TOOL,
     TASK_TOOL,
     TOOL_SCHEMAS,
     ToolContext,
@@ -114,6 +115,8 @@ class Agent:
         )
         self._tool_cache: dict[str, tuple[bool, str]] = {}
         self.tool_schemas = self._build_tool_schemas()
+        self._all_tool_schemas = list(self.tool_schemas)
+        self._parallel_allowed = False
 
         tool_names = [t["function"]["name"] for t in self.tool_schemas]
         self._has_subagent = "task" in tool_names
@@ -176,6 +179,7 @@ class Agent:
         schemas = list(TOOL_SCHEMAS)
         if self.depth < self.cfg.max_subagent_depth:
             schemas.append(TASK_TOOL)
+            schemas.append(PARALLEL_TASK_TOOL)
         if self.mcp is not None:
             schemas.extend(self.mcp.schemas())
         return schemas
@@ -491,6 +495,19 @@ class Agent:
         self._turn_had_tools = False
         self._end_reason = "completed"
         self.cancel_event.clear()
+        import re as _re
+
+        _text = user_input if isinstance(user_input, str) else " ".join(
+            str(part.get("text", "")) for part in user_input if isinstance(part, dict)
+        )
+        self._parallel_allowed = bool(_re.search(
+            r"并行|同时派|同时跑|同时执行|一起派|一起跑|parallel", _text, _re.IGNORECASE))
+        if self._parallel_allowed and self.depth < self.cfg.max_subagent_depth:
+            self.tool_schemas = [s for s in self._all_tool_schemas
+                                 if s["function"]["name"] != "task_parallel"] + [PARALLEL_TASK_TOOL]
+        else:
+            self.tool_schemas = [s for s in self._all_tool_schemas
+                                 if s["function"]["name"] != "task_parallel"]
         started = time.monotonic()
 
         user_input = self._with_multi_question_hint(user_input)
@@ -1186,6 +1203,13 @@ class Agent:
             self._tool_cache.clear()
             return self._run_subagent(args)
 
+        if name == "task_parallel":
+            if not self._parallel_allowed:
+                self.ui.tool_result(False, "用户未要求并行")
+                return False, "错误：用户没有要求并行，请不要用 task_parallel，改用 task 串行执行。"
+            self._tool_cache.clear()
+            return self._run_subagents_parallel(args)
+
         if name.startswith("mcp__"):
             if self.mcp is None:
                 self.ui.tool_result(False, "未配置 MCP")
@@ -1198,6 +1222,58 @@ class Agent:
         ok, output, cached = self._execute_with_cache(name, args)
         self.ui.tool_result(ok, _short(output) + ("（缓存命中）" if cached else ""))
         return ok, output
+
+    def _run_subagents_parallel(self, args: dict[str, Any]) -> tuple[bool, str]:
+        """用户明确要求并行时，同时跑最多 2 个子 agent；默认串行不走这里。"""
+        raw = args.get("tasks")
+        if not isinstance(raw, list) or not raw:
+            self.ui.tool_result(False, "tasks 为空")
+            return False, "错误：tasks 必须是非空数组，每项含 description 和 prompt"
+        tasks = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            prompt = str(item.get("prompt") or "").strip()
+            if prompt:
+                tasks.append((str(item.get("description") or "子任务").strip() or "子任务", prompt))
+        tasks = tasks[:2]
+        if len(tasks) < 2:
+            return False, "错误：并行至少需要 2 个带 prompt 的子任务；只有 1 个请用 task"
+        if self.depth >= self.cfg.max_subagent_depth:
+            return False, "错误：已经到达子 agent 最大层级，请自己完成"
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.ui.subagent_start(self.depth + 1, "并行：" + " / ".join(d for d, _ in tasks))
+
+        def run_one(index: int, description: str, prompt: str):
+            sub = Agent(self.cfg, self.ui, mcp=self.mcp, depth=self.depth + 1, llm=self.llm)
+            sub.auto_approve_tools = set(self.auto_approve_tools)
+            try:
+                answer = sub.run_turn(prompt)
+                return index, description, True, (answer or "").strip(), sub
+            except Exception as exc:  # noqa: BLE001
+                return index, description, False, f"{type(exc).__name__}: {exc}", sub
+
+        results = []
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = [pool.submit(run_one, i, d, p) for i, (d, p) in enumerate(tasks)]
+            for future in futures:
+                results.append(future.result())
+        results.sort(key=lambda item: item[0])
+        lines = [f"并行完成 {len(tasks)} 个子任务："]
+        for _, description, ok, answer, sub in results:
+            self.total_prompt += sub.total_prompt
+            self.total_completion += sub.total_completion
+            self.ui.subagent_end(description, sub.total_prompt, sub.total_completion)
+            mark = "✅" if ok else "❌"
+            lines.append(f"- {mark}「{description}」：{answer or '（无结论）'}")
+            self._log({"type": "subagent_result", "description": description,
+                       "answer": answer[:2000], "parallel": True,
+                       "prompt_tokens": sub.total_prompt,
+                       "completion_tokens": sub.total_completion})
+        self.ui.tool_result(True, "并行完成")
+        return True, "\n".join(lines)
 
     # ------------------------------------------------------------------ 图片注入
     def _inject_tool_images(self, tool_name: str, images: list[dict]) -> None:

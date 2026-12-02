@@ -1512,6 +1512,37 @@ TASK_TOOL: dict[str, Any] = {
     },
 }
 
+
+PARALLEL_TASK_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "task_parallel",
+        "description": (
+            "【仅当用户在本轮明确要求“并行”时才使用】一次派出 2 个互相独立的子 agent 同时执行。"
+            "每个子任务必须没有先后依赖、不写同一个文件。"
+            "有依赖的任务请改用 task 串行执行；普通情况一律用 task。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "2 个互相独立的子任务",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "description": {"type": "string", "description": "3-8 个字的任务标签"},
+                            "prompt": {"type": "string", "description": "给子 agent 的完整自包含任务说明"},
+                        },
+                        "required": ["prompt"],
+                    },
+                }
+            },
+            "required": ["tasks"],
+        },
+    },
+}
+
 def tool_history_search(ctx: ToolContext, query: str, limit: int = 8) -> str:
     """在历史记录里按关键词找更早的细节（只读，不改状态）。"""
     from . import sessions as _sess
