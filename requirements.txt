@@ -33,5 +33,42 @@ pandas==3.1.2
 numpy==2.5.5
 psutil==7.2.2
 
+
+# 中文处理 / 文档转换 / 图表
+jieba==0.42.1
+zhconv==1.4.3
+charset-normalizer==3.5.3
+markitdown==0.1.9
+reportlab==5.1.3
+py7zr==1.1.4
+matplotlib==3.11.2
+
+# 数据库驱动（配合 run_shell 脚本或后续 db_query 工具使用）
+oracledb==26.2.0
+ibm_db==3.4.0
+pymssql==2.4.6
+psycopg[binary]==3.3.9
+pymongo==4.20.2
+redis==8.2.0
+clickhouse-connect==1.14.0
+
+
+# 远程连接（SSH/SCP/SFTP/跳板机、Windows WinRM）
+paramiko==5.1.0
+scp==0.16.2
+fabric==3.2.3
+pywinrm==0.5.0
+
+# 桌面自动化（鼠标/键盘/窗口）
+pyautogui==0.9.54
+pywinauto==0.6.9
+
+
+# 离线 OCR（本地 CPU） / 加密压缩包 / 轻量检索
+rapidocr-onnxruntime==1.4.4
+opencv-python==5.1.0.95
+pyzipper==0.4.0
+rank_bm25==0.2.2
+
 # Windows 专用（Word/Excel COM 转换、进程管理）
 pywin32==312; sys_platform == "win32"

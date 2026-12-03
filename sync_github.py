@@ -92,10 +92,12 @@ def sync(token_value: str) -> str:
 
     def req(client, method: str, url: str, **kwargs):
         last = None
-        for _ in range(4):
+        for _ in range(6):
             try:
                 resp = client.request(method, url, **kwargs)
-                if resp.status_code in (403, 429):
+                if resp.status_code in (400, 403, 429):
+                    # 并发上传时 GitHub 偶尔返回 400/403（二级限流/校验），退避后重试
+                    log(f"GitHub {resp.status_code}：{url.split('/')[-1]}，30 秒后重试")
                     time.sleep(30)
                     last = resp
                     continue
@@ -131,7 +133,7 @@ def sync(token_value: str) -> str:
             return path.replace("\\", "/"), resp.json()["sha"]
 
         blobs: dict[str, str] = {}
-        with cf.ThreadPoolExecutor(max_workers=6) as pool:
+        with cf.ThreadPoolExecutor(max_workers=3) as pool:
             for path, sha in pool.map(upload, files):
                 blobs[path] = sha
         tree = [{"path": p, "mode": "100644", "type": "blob", "sha": s}

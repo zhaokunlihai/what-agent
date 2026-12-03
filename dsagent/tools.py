@@ -8,8 +8,10 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import pathlib
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -504,6 +506,116 @@ def tool_read_image(ctx: ToolContext, path: str, max_images: int = 4) -> str:
     lines.append("")
     lines.append("请根据图片里的文字/表格/数字回答，不要凭文件名猜测。")
     return "\n".join(lines)
+
+
+_OCR_ENGINE = None
+_OCR_LOCK = threading.Lock()
+
+
+def _ocr_engine():
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        with _OCR_LOCK:
+            if _OCR_ENGINE is None:
+                try:
+                    import rapidocr_onnxruntime
+                    from rapidocr_onnxruntime import RapidOCR
+                except ImportError as exc:  # pragma: no cover - 可选依赖
+                    raise ToolError(
+                        "没有安装离线 OCR（rapidocr-onnxruntime）。"
+                        "请安装：python -m pip install rapidocr-onnxruntime"
+                    ) from exc
+                models_dir = pathlib.Path(rapidocr_onnxruntime.__file__).resolve().parent / "models"
+                required = (
+                    "ch_PP-OCRv4_det_infer.onnx",
+                    "ch_PP-OCRv4_rec_infer.onnx",
+                    "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                )
+                missing = [name for name in required if not (models_dir / name).is_file()]
+                if missing:
+                    raise ToolError(
+                        "离线 OCR 模型缺失：" + "、".join(missing)
+                        + f"（应位于 {models_dir}）。"
+                        "请不要让程序联网下载：用离线轮子重装 rapidocr-onnxruntime==1.4.4，"
+                        "或把 models 目录补齐后重试。"
+                    )
+                _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
+
+
+def _ocr_one(source) -> str:
+    engine = _ocr_engine()
+    result, _elapsed = engine(source)
+    lines = []
+    for item in result or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            text = str(item[1]).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines)
+
+
+def tool_ocr(ctx: ToolContext, path: str, pages: str = "all",
+             output: str = "", max_files: int = 10) -> str:
+    """离线 OCR：扫描件图片/PDF/整个文件夹 → 文字（rapidocr，本地 CPU）。"""
+    source = ctx.resolve_read(path)
+    if not source.exists():
+        raise ToolError(f"文件或目录不存在：{path}")
+    image_suffixes = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+
+    def ocr_pdf(pdf_path: Path, selected: str) -> str:
+        import fitz
+
+        doc = fitz.open(str(pdf_path))
+        try:
+            page_numbers = _parse_page_list(selected, doc.page_count)
+            chunks = []
+            for number in page_numbers:
+                page = doc[number - 1]
+                pix = page.get_pixmap(dpi=150)
+                text = _ocr_one(pix.tobytes("png"))
+                chunks.append(f"## 第 {number} 页\n\n{text or '（本页未识别到文字）'}")
+            return "\n\n".join(chunks)
+        finally:
+            doc.close()
+
+    if source.is_dir():
+        files = [item for item in sorted(source.iterdir())
+                 if item.is_file() and (item.suffix.lower() in image_suffixes or item.suffix.lower() == ".pdf")]
+        files = files[: max(1, min(int(max_files), 50))]
+        if not files:
+            raise ToolError("目录里没有可 OCR 的图片/PDF")
+        out_dir = ctx.workspace / "output" / "ocr"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        lines = [f"# 批量 OCR：{len(files)} 个文件"]
+        for item in files:
+            text = ocr_pdf(item, "all") if item.suffix.lower() == ".pdf" else _ocr_one(str(item))
+            target = out_dir / (item.stem + ".md")
+            target.write_text(f"# OCR：{item.name}\n\n{text}\n", encoding="utf-8")
+            preview = text.replace("\n", " ")[:80]
+            lines.append(f"- {item.name}：{len(text)} 字 → {target.relative_to(ctx.workspace)}  「{preview}」")
+        return "\n".join(lines)
+
+    suffix = source.suffix.lower()
+    if suffix == ".pdf":
+        text = ocr_pdf(source, pages)
+    elif suffix in image_suffixes:
+        text = _ocr_one(str(source))
+    else:
+        raise ToolError("ocr 只支持图片（png/jpg/bmp/tif/webp）和 PDF")
+
+    if output:
+        out = ctx.resolve(output)
+    else:
+        out = ctx.workspace / "output" / "ocr" / (source.stem + ".md")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f"# OCR：{source.name}\n\n{text}\n", encoding="utf-8")
+    try:
+        shown = out.relative_to(ctx.workspace)
+    except ValueError:
+        shown = out
+    preview = text[:1200] + ("\n…（已截断，完整内容在文件）" if len(text) > 1200 else "")
+    return f"# OCR 完成：{source.name}（{len(text)} 字）\n已保存：{shown}\n\n{preview}"
 
 
 def tool_read_pdf(
@@ -2119,8 +2231,29 @@ TOOL_SCHEMAS.append({
     },
 })
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "ocr",
+        "description": (
+            "离线 OCR（rapidocr，本地 CPU）：把扫描件图片/PDF/文件夹识别成文字并保存 Markdown。"
+            "适合批量扫描件、需要把文字入库/检索的场景；比让多模态模型逐页看更省 token。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "图片、PDF 或文件夹路径"},
+                "pages": {"type": "string", "description": "PDF 页码范围：all/1-3/1,3,5，默认 all"},
+                "output": {"type": "string", "description": "输出 md 路径（可选，默认 output/ocr/）"},
+                "max_files": {"type": "integer", "description": "文件夹批量时最多处理几个文件，默认 10"},
+            },
+            "required": ["path"],
+        },
+    },
+})
+
 # 需要用户确认的工具
-NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files", "pdf_tables", "pdf_merge"}
+NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files", "pdf_tables", "pdf_merge", "ocr"}
 
 _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
@@ -2138,6 +2271,7 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "merge_files": tool_merge_files,
     "pdf_tables": tool_pdf_tables,
     "pdf_merge": tool_pdf_merge,
+    "ocr": tool_ocr,
     "history_search": tool_history_search,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
