@@ -47,6 +47,7 @@ matplotlib==3.11.2
 oracledb==26.2.0
 ibm_db==3.4.0
 pymssql==2.4.6
+pymysql==1.2.4
 psycopg[binary]==3.3.9
 pymongo==4.20.2
 redis==8.2.0
