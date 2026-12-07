@@ -8,6 +8,8 @@
 - 只有一个用户（你），一个 Agent 实例，串行执行
 - /api/chat 用 SSE 流式返回：文本增量、思考、工具调用、工具结果、图片
 - 写文件和执行命令默认自动允许（页面上可关掉）
+- v67 多标签事件传输：/ws/tab WebSocket 通道 + /api/tab/events 长轮询回退，
+  由 DSAGENT_TRANSPORT=auto|ws|longpoll|poll 控制（默认 auto；longpoll/poll 一键回退）
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import time
 
@@ -298,18 +301,61 @@ class TabState:
         self.started_at: float = 0.0
         self.finished_at: float = 0.0
         self.last_error = ""
+        self.current_request_id = ""
+        self._event_lock = threading.Lock()
+        try:
+            import hashlib
 
-    def record_event(self, item: dict) -> None:
-        entry = {"i": len(self.events), **item}
-        self.events.append(entry)
-        if len(self.events) > 3000:
-            self.events = self.events[-2000:]
+            digest = hashlib.md5(tab_id.encode("utf-8")).hexdigest()[:16]
+            event_dir = state.cfg.workspace / "output" / "tab-events"
+            event_dir.mkdir(parents=True, exist_ok=True)
+            self.events_path = event_dir / f"tab-{digest}.jsonl"
+        except Exception:
+            self.events_path = None
+        self._event_counter = 0
+        self._load_persisted_events()
+
+    def _load_persisted_events(self) -> None:
+        if self.events_path is None or not self.events_path.is_file():
+            return
+        try:
+            lines = self.events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        loaded = []
+        for line in lines[-1000:]:
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                loaded.append(item)
+        if loaded:
+            self.events = loaded[-2000:]
+            self._event_counter = max(int(x.get("i") or 0) for x in self.events) + 1
+
+    def record_event(self, item: dict) -> dict:
+        with self._event_lock:
+            item["i"] = self._event_counter
+            self._event_counter += 1
+            self.events.append(item)
+            if len(self.events) > 3000:
+                self.events = self.events[-2000:]
+            if self.events_path is not None:
+                try:
+                    with self.events_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
+                except OSError:
+                    pass
+        return item
 
 
-def _tab_state(request: Request) -> tuple["AppState", TabState]:
-    state = get_state()
-    tab_id = (request.headers.get("x-tab-id") or request.query_params.get("tab") or "default").strip()[:64]
-    tab_id = tab_id or "default"
+def _tab_key(raw: str) -> str:
+    """标签页 id 归一化（HTTP 头和 WS query 共用同一套规则）。"""
+    return (raw or "").strip()[:64] or "default"
+
+
+def _get_or_create_tab(state: "AppState", tab_id: str) -> TabState:
     tab = state.tabs.get(tab_id)
     if tab is None:
         tab = TabState(state, tab_id)
@@ -317,7 +363,71 @@ def _tab_state(request: Request) -> tuple["AppState", TabState]:
         if len(state.tabs) > 24:
             for old_id in list(state.tabs)[:-24]:
                 state.tabs.pop(old_id, None)
-    return state, tab
+    return tab
+
+
+def _tab_state(request: Request) -> tuple["AppState", TabState]:
+    state = get_state()
+    tab_id = _tab_key(request.headers.get("x-tab-id") or request.query_params.get("tab") or "default")
+    return state, _get_or_create_tab(state, tab_id)
+
+
+# ---------------------------------------------------------------- 事件传输模式（v67）
+# DSAGENT_TRANSPORT=auto|ws|longpoll|poll（默认 auto，读环境变量，未知值按 auto 处理）。
+# - auto     后端同时提供 WS 与长轮询，前端先试 WS、失败自动回退（默认，保守）；
+# - ws       前端只走 WS（后端仍保留长轮询接口，避免单点死路）；
+# - longpoll 前端只走原有长轮询（v65 已验证的稳定通道，一键回退用）；
+# - poll     前端走短轮询（wait=0），代理环境最保守。
+# /api/tab/events 的行为在任何模式下都不变——回退路径永远可用。
+TRANSPORT_MODES = ("auto", "ws", "longpoll", "poll")
+DEFAULT_WS_HEARTBEAT = 12.0   # 12 秒无事件发一次应用层心跳帧（{"type":"ping"}）
+_WS_POLL_SECONDS = 0.1        # WS 服务端轮询 TabState.events 的间隔（≤0.2s，推送到浏览器约 100ms）
+
+
+def transport_mode() -> str:
+    raw = (os.getenv("DSAGENT_TRANSPORT") or "").strip().lower()
+    return raw if raw in TRANSPORT_MODES else "auto"
+
+
+def ws_available() -> bool:
+    """当前模式是否提供 WS 通道（auto/ws 提供；longpoll/poll 明确关闭）。"""
+    return transport_mode() in ("auto", "ws")
+
+
+def ws_heartbeat_seconds() -> float:
+    """应用层心跳间隔，默认 12s；DSAGENT_WS_HEARTBEAT 可覆盖（测试用 0.5~1s）。"""
+    try:
+        value = float(os.getenv("DSAGENT_WS_HEARTBEAT") or DEFAULT_WS_HEARTBEAT)
+    except ValueError:
+        value = DEFAULT_WS_HEARTBEAT
+    return max(0.5, min(60.0, value))
+
+
+_ws_clients_lock = threading.Lock()
+_ws_client_seq = 0
+_ws_clients: dict[int, str] = {}   # client_id -> tab_id
+
+
+def _ws_client_add(tab_id: str) -> int:
+    global _ws_client_seq
+    with _ws_clients_lock:
+        _ws_client_seq += 1
+        client_id = _ws_client_seq
+        _ws_clients[client_id] = tab_id
+        return client_id
+
+
+def _ws_client_remove(client_id: int) -> None:
+    with _ws_clients_lock:
+        _ws_clients.pop(client_id, None)
+
+
+def ws_client_count(tab_id: str | None = None) -> int:
+    """当前 WS 连接数（tab_id 给定时只数该标签页）。"""
+    with _ws_clients_lock:
+        if tab_id is None:
+            return len(_ws_clients)
+        return sum(1 for item in _ws_clients.values() if item == tab_id)
 
 
 def _run_with_degrade(cfg, agent: Agent, content, push) -> str:
@@ -1036,10 +1146,14 @@ async def api_model_params_set(request: Request) -> JSONResponse:
             cfg.compact_at = max(2000, int(body["compact_at"]))
     except (TypeError, ValueError) as exc:
         return JSONResponse({"ok": False, "error": f"参数不合法：{exc}"}, status_code=400)
+    # v67：手动改参数也默认写回 .env（刷新/重启保持）；传 persist=false 可只改本次
+    persisted = False
+    if bool(body.get("persist", True)):
+        persisted = _persist_model_params(cfg)
     return JSONResponse({"ok": True, "temperature": cfg.temperature,
                          "max_tokens": cfg.max_tokens, "enable_thinking": cfg.enable_thinking,
                          "context_window": cfg.context_window, "compact_at": cfg.compact_at,
-                         "max_steps": cfg.max_steps})
+                         "max_steps": cfg.max_steps, "persisted": persisted})
 
 
 async def api_memory_save(request: Request) -> JSONResponse:
@@ -1300,6 +1414,7 @@ async def api_session_import(request: Request) -> JSONResponse:
 async def api_tab_info(request: Request) -> JSONResponse:
     state, tab = _tab_state(request)
     agent = tab.agent
+    preset_state = _load_presets_state(state.cfg.workspace)
     return JSONResponse({
         "model": state.cfg.model, "base_url": state.cfg.base_url, "offline": state.cfg.offline,
         "workspace": str(state.cfg.workspace), "session_id": agent.session_id,
@@ -1310,6 +1425,12 @@ async def api_tab_info(request: Request) -> JSONResponse:
         "thinking": state.cfg.enable_thinking, "max_images": state.cfg.max_images,
         "max_upload_mb": state.cfg.max_upload_mb, "capabilities": state.capabilities,
         "tab_id": tab.tab_id,
+        "preset": preset_state["active"], "temperature": state.cfg.temperature,
+        "max_tokens": state.cfg.max_tokens, "max_steps": state.cfg.max_steps,
+        "model_health": state.model_health,
+        # v67 事件传输：前端据此锁定通道（auto 时 ws=true，前端先试 WS）
+        "transport": transport_mode(), "ws": ws_available(),
+        "ws_clients": ws_client_count(),
     })
 
 
@@ -1375,7 +1496,10 @@ async def api_tab_messages(request: Request) -> JSONResponse:
 async def api_tab_status(request: Request) -> JSONResponse:
     state, tab = _tab_state(request)
     return JSONResponse({"ok": True, "active": tab.active, "count": len(tab.events),
-                         "session_id": tab.agent.session_id, "tab_id": tab.tab_id})
+                         "session_id": tab.agent.session_id, "tab_id": tab.tab_id,
+                         # v67：传输模式指标（前端状态栏/排障用）
+                         "transport": transport_mode(), "ws": ws_available(),
+                         "ws_clients": ws_client_count(tab.tab_id)})
 
 
 async def api_tab_stop(request: Request) -> JSONResponse:
@@ -1392,9 +1516,107 @@ async def api_tab_events(request: Request) -> JSONResponse:
         since = int(request.query_params.get("since", "0"))
     except ValueError:
         since = 0
+    try:
+        wait = max(0, min(30, int(request.query_params.get("wait", "0"))))
+    except ValueError:
+        wait = 0
     items = [item for item in tab.events if int(item.get("i", 0)) >= since]
+    if not items and wait:
+        import asyncio
+        deadline = time.time() + wait
+        while time.time() < deadline and tab.active:
+            await asyncio.sleep(0.4)
+            items = [item for item in tab.events if int(item.get("i", 0)) >= since]
+            if items:
+                break
     return JSONResponse({"ok": True, "active": tab.active, "events": items,
+                         "last": tab.events[-1].get("i", -1) if tab.events else -1,
                          "session_id": tab.agent.session_id})
+
+
+# ---------------------------------------------------------------- WebSocket 事件通道（v67）
+# 协议（事件帧与 /api/tab/events 同构，前端按 i 去重续传）：
+#   连接  ws://<host>/ws/tab?tab=<tab_id>&since=<lastId+1>（since 含：推送 i >= since）
+#   事件  {"i": 12, "type": "text", ...}   —— 原样推送 TabState.events 中 i >= since 的项
+#   心跳  {"type": "ping", "i": <当前水位>} —— 无事件超过 DSAGENT_WS_HEARTBEAT（默认 12s）
+#   结束  {"type": "close", "reason": "done"} 后服务端关闭连接（任务 active=False 且已发 done）
+# 传输入口受 DSAGENT_TRANSPORT 控制：longpoll/poll 模式下握手直接拒绝（前端走长轮询）。
+async def _ws_watch_disconnect(websocket: WebSocket) -> None:
+    """监听客户端断开：浏览器不往服务端发消息，receive 仅用于感知 disconnect。"""
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+    except (WebSocketDisconnect, RuntimeError):
+        return
+
+
+async def ws_tab_events(websocket: WebSocket) -> None:
+    # 访问口令（DSAGENT_WEB_TOKEN）时 WS 也必须校验：BaseHTTPMiddleware 不管 websocket scope，
+    # 浏览器 WS 握手会带上 cookie，所以 cookie 或 URL token 二者其一匹配即可。
+    token = _web_env("DSAGENT_WEB_TOKEN")
+    if token:
+        supplied = (websocket.query_params.get("token")
+                    or websocket.cookies.get("ds_web_token") or "")
+        if supplied != token:
+            await websocket.close(code=1008, reason="需要访问口令")
+            return
+    mode = transport_mode()
+    if not ws_available():
+        # 明确关掉 WS 的模式：握手阶段拒绝，前端立即降级（可一键回退，不破坏长轮询）
+        await websocket.close(code=1013, reason=f"transport={mode}")
+        return
+    state = get_state()
+    tab = _get_or_create_tab(state, _tab_key(
+        websocket.query_params.get("tab") or "default"))
+    try:
+        since = int(websocket.query_params.get("since") or 0)
+    except ValueError:
+        since = 0
+    await websocket.accept()
+    client_id = _ws_client_add(tab.tab_id)
+    heartbeat = ws_heartbeat_seconds()
+    cursor = since
+    last_sent = time.time()
+    done_sent = False
+    receiver = asyncio.create_task(_ws_watch_disconnect(websocket))
+    try:
+        while True:
+            if receiver.done():
+                break  # 客户端已断开
+            # 补发/实时推送 i >= cursor 的事件；events 会被新一轮 chat 整体清空，故用快照遍历
+            for item in list(tab.events):
+                seq = int(item.get("i", 0))
+                if seq < cursor:
+                    continue
+                await websocket.send_text(json.dumps(item, ensure_ascii=False, default=str))
+                cursor = seq + 1
+                last_sent = time.time()
+            last_event = tab.events[-1] if tab.events else None
+            if (not tab.active and last_event is not None
+                    and last_event.get("type") == "done"
+                    and int(last_event.get("i", 0)) < cursor):
+                await websocket.send_text(json.dumps(
+                    {"type": "close", "reason": "done", "i": cursor - 1}, ensure_ascii=False))
+                done_sent = True
+                break
+            now = time.time()
+            if now - last_sent >= heartbeat:
+                await websocket.send_text(json.dumps(
+                    {"type": "ping", "i": cursor - 1}, ensure_ascii=False))
+                last_sent = now
+            await asyncio.sleep(_WS_POLL_SECONDS)
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        pass  # 客户端断开/连接已失效：统一走 finally 清理
+    finally:
+        receiver.cancel()
+        await asyncio.gather(receiver, return_exceptions=True)
+        _ws_client_remove(client_id)
+        try:
+            await websocket.close(code=1000 if done_sent else 1001)
+        except (RuntimeError, OSError):
+            pass
 
 
 async def api_tab_chat(request: Request) -> StreamingResponse | JSONResponse:
@@ -1862,6 +2084,13 @@ async def api_prompt(request: Request) -> JSONResponse:
     })
 
 
+# ---------------------------------------------------------------- 模型预设（v67）
+# 预设 = 运行参数组合（temperature/max_tokens/max_steps/enable_thinking）。
+# 行为：选中即应用 → 写入 output/model-presets.json（active）+ .env（重启仍生效），
+#       刷新页面/重启服务后下拉框仍显示当前预设（v66 之前只改内存、刷新即丢）。
+_PRESET_KEYS = ("temperature", "max_tokens", "max_steps", "enable_thinking")
+
+
 def _presets_path(workspace: Path) -> Path:
     return Path(workspace) / "output" / "model-presets.json"
 
@@ -1874,19 +2103,104 @@ def _default_presets() -> dict:
     }
 
 
-def _load_presets(workspace: Path) -> dict:
+def _load_presets_state(workspace: Path) -> dict:
+    """返回 {"presets": {...}, "active": "严谨"}；兼容 v66 的扁平预设文件。"""
     try:
         data = json.loads(_presets_path(workspace).read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data:
-            return data
     except (OSError, json.JSONDecodeError):
-        pass
-    return _default_presets()
+        data = None
+    presets: dict = {}
+    active = ""
+    if isinstance(data, dict) and isinstance(data.get("presets"), dict) and data["presets"]:
+        presets = {k: v for k, v in data["presets"].items() if isinstance(v, dict)}
+        active = str(data.get("active") or "")
+    elif isinstance(data, dict) and data:
+        # v66 扁平格式：{"快速": {...}, ...}
+        presets = {k: v for k, v in data.items() if isinstance(v, dict) and "temperature" in v}
+    merged = _default_presets()
+    merged.update(presets)
+    if active and active not in merged:
+        active = ""
+    return {"presets": merged, "active": active}
+
+
+def _save_presets_state(workspace: Path, state_data: dict) -> None:
+    path = _presets_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state_data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _env_file_path() -> Path:
+    """测试可用 DSAGENT_ENV_PATH 指到临时文件，避免改到真实 .env。"""
+    override = (os.getenv("DSAGENT_ENV_PATH") or "").strip()
+    return Path(override) if override else PROJECT_ROOT / ".env"
+
+
+def _preset_payload(cfg) -> dict:
+    return {
+        "temperature": round(float(cfg.temperature), 3),
+        "max_tokens": int(cfg.max_tokens),
+        "max_steps": int(cfg.max_steps),
+        "enable_thinking": cfg.enable_thinking,
+    }
+
+
+def _clean_preset_values(params: dict, base: dict) -> dict:
+    """把外部传入的预设参数清洗成合法范围；非法值回退到 base。"""
+    def _num(value, fallback, cast, low, high):
+        try:
+            return max(low, min(cast(value), high))
+        except (TypeError, ValueError):
+            return fallback
+
+    thinking = params.get("enable_thinking", base.get("enable_thinking"))
+    if thinking is not None:
+        if isinstance(thinking, str):
+            lowered = thinking.strip().lower()
+            thinking = True if lowered in ("1", "true", "on", "yes", "开") else (
+                False if lowered in ("0", "false", "off", "no", "关") else None)
+        else:
+            thinking = bool(thinking)
+    return {
+        "temperature": _num(params.get("temperature"), base.get("temperature", 0.3), float, 0.0, 2.0),
+        "max_tokens": _num(params.get("max_tokens"), base.get("max_tokens", 8192), int, 256, 65536),
+        "max_steps": _num(params.get("max_steps"), base.get("max_steps", 60), int, 1, 500),
+        "enable_thinking": thinking,
+    }
+
+
+def _apply_preset_to_cfg(cfg, item: dict) -> None:
+    values = _clean_preset_values(item, _preset_payload(cfg))
+    cfg.temperature = values["temperature"]
+    cfg.max_tokens = values["max_tokens"]
+    cfg.max_steps = values["max_steps"]
+    cfg.enable_thinking = values["enable_thinking"]
+
+
+def _persist_model_params(cfg) -> bool:
+    """把运行参数写进 .env（下次启动仍生效）。失败只返回 False，不影响本次生效。"""
+    try:
+        from .modelconfig import update_env_file
+
+        thinking = cfg.enable_thinking
+        thinking_text = "auto" if thinking is None else ("1" if thinking else "0")
+        update_env_file(
+            {
+                "DSAGENT_TEMPERATURE": f"{float(cfg.temperature):g}",
+                "DSAGENT_MAX_TOKENS": str(int(cfg.max_tokens)),
+                "DSAGENT_MAX_STEPS": str(int(cfg.max_steps)),
+                "DSAGENT_ENABLE_THINKING": thinking_text,
+            },
+            path=_env_file_path(),
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def api_model_presets(request: Request) -> JSONResponse:
     state = get_state()
-    presets = _load_presets(state.cfg.workspace)
+    data = _load_presets_state(state.cfg.workspace)
     if request.method == "POST":
         try:
             body = await request.json()
@@ -1895,35 +2209,39 @@ async def api_model_presets(request: Request) -> JSONResponse:
         action = str(body.get("action") or "apply")
         name = str(body.get("name") or "").strip()
         if action == "save":
-            params = body.get("params") or {}
-            presets[name or f"预设{len(presets) + 1}"] = {
-                "temperature": float(params.get("temperature", state.cfg.temperature)),
-                "max_tokens": int(params.get("max_tokens", state.cfg.max_tokens)),
-                "enable_thinking": params.get("enable_thinking", state.cfg.enable_thinking),
-                "max_steps": int(params.get("max_steps", state.cfg.max_steps)),
-            }
-            _presets_path(state.cfg.workspace).parent.mkdir(parents=True, exist_ok=True)
-            _presets_path(state.cfg.workspace).write_text(
-                json.dumps(presets, ensure_ascii=False, indent=1), encoding="utf-8")
-            return JSONResponse({"ok": True, "presets": presets})
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            base = _preset_payload(state.cfg)
+            values = _clean_preset_values(params, base)
+            preset_name = name or f"预设{len(data['presets']) + 1}"
+            data["presets"][preset_name] = values
+            _save_presets_state(state.cfg.workspace, data)
+            return JSONResponse({"ok": True, "saved": preset_name,
+                                 "presets": data["presets"], "active": data["active"]})
         if action == "delete":
-            presets.pop(name, None)
-            _presets_path(state.cfg.workspace).write_text(
-                json.dumps(presets, ensure_ascii=False, indent=1), encoding="utf-8")
-            return JSONResponse({"ok": True, "presets": presets})
-        item = presets.get(name)
+            if not name or name not in data["presets"]:
+                return JSONResponse({"ok": False, "error": "没有这个预设"}, status_code=404)
+            data["presets"].pop(name, None)
+            if data["active"] == name:
+                data["active"] = ""
+            _save_presets_state(state.cfg.workspace, data)
+            return JSONResponse({"ok": True, "deleted": name,
+                                 "presets": data["presets"], "active": data["active"]})
+        if action != "apply":
+            return JSONResponse({"ok": False, "error": f"不认识的动作：{action}"}, status_code=400)
+        item = data["presets"].get(name)
         if not item:
-            return JSONResponse({"ok": False, "error": "没有这个预设"}, status_code=404)
-        state.cfg.temperature = float(item.get("temperature", state.cfg.temperature))
-        state.cfg.max_tokens = int(item.get("max_tokens", state.cfg.max_tokens))
-        state.cfg.max_steps = int(item.get("max_steps", state.cfg.max_steps))
-        if "enable_thinking" in item:
-            state.cfg.enable_thinking = item["enable_thinking"]
-        return JSONResponse({"ok": True, "applied": name, "temperature": state.cfg.temperature,
-                             "max_tokens": state.cfg.max_tokens,
-                             "enable_thinking": state.cfg.enable_thinking,
-                             "max_steps": state.cfg.max_steps})
-    return JSONResponse({"ok": True, "presets": presets})
+            return JSONResponse({"ok": False, "error": f"没有这个预设：{name or '（空）'}"},
+                                status_code=404)
+        _apply_preset_to_cfg(state.cfg, item)
+        data["active"] = name
+        _save_presets_state(state.cfg.workspace, data)
+        persisted = _persist_model_params(state.cfg)
+        payload = _preset_payload(state.cfg)
+        # params 是 v67 新结构；同时保留顶层字段，兼容旧前端/旧测试
+        return JSONResponse({"ok": True, "applied": name, "active": name,
+                             "params": payload, "persisted": persisted, **payload})
+    return JSONResponse({"ok": True, "presets": data["presets"], "active": data["active"],
+                         "params": _preset_payload(state.cfg)})
 
 
 async def api_tab_anchors(request: Request) -> JSONResponse:
@@ -2080,6 +2398,8 @@ async def api_session_summary(request: Request) -> JSONResponse:
 
 
 routes = [
+    # v67 事件传输：WS 通道（长轮询 /api/tab/events 保留，任何模式都可回退）
+    WebSocketRoute("/ws/tab", ws_tab_events),
     Route("/api/session/messages", api_session_messages),
     Route("/api/session/summary", api_session_summary),
     Route("/api/chat/stop", api_chat_stop, methods=["POST"]),
@@ -2565,6 +2885,8 @@ def main() -> int:
     host = _web_env("DSAGENT_WEB_HOST", "127.0.0.1") or "127.0.0.1"
     token_on = bool(_web_env("DSAGENT_WEB_TOKEN"))
     print(f"dsagent 网页控制台启动中：http://127.0.0.1:{port}")
+    print(f"事件传输：DSAGENT_TRANSPORT={transport_mode()}（auto=WS 优先，失败自动回退长轮询/短轮询；"
+          f"设 longpoll 可一键退回 v66 稳定通道）")
     if host not in ("127.0.0.1", "localhost"):
         try:
             import socket

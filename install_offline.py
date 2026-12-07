@@ -46,14 +46,26 @@ def main() -> int:
     print("dsagent 离线依赖安装")
     print("=" * 60)
 
-    wheel_candidates = [ROOT / "offline-wheels", ROOT / "output" / "offline-wheels"]
-    wheels = next((path for path in wheel_candidates if path.is_dir()), wheel_candidates[0])
+    # v67：主 wheel 包 + 增量 wheel 包（WebSocket/pywebview 桌面壳）都支持。
+    # 用户可只解压 v67 更新包（里面自带 offline-wheels-addon/），不必重新下载 256MB 主包。
+    wheel_dirs = [
+        path for path in (
+            ROOT / "offline-wheels",
+            ROOT / "output" / "offline-wheels",
+            ROOT / "offline-wheels-addon",
+            ROOT / "output" / "offline-wheels-addon",
+            ROOT / "offline-wheels-addon-v67",
+            ROOT / "output" / "offline-wheels-addon-v67",
+        ) if path.is_dir()
+    ]
+    wheels = wheel_dirs[0] if wheel_dirs else ROOT / "offline-wheels"
     requirements = ROOT / "requirements.txt"
-    if not wheels.is_dir():
+    if not wheel_dirs:
         print("[x] 没有找到 offline-wheels 目录。")
         print("    请先把 dsagent-offline-wheels-*.zip 解压到：")
         print(f"    {ROOT}")
         print("    解压后应得到：offline-wheels/（里面是 100+ 个 .whl 文件）")
+        print("    （v67 新增依赖的增量包 offline-wheels-addon/ 放在同目录即可，本脚本会自动带上）")
         pause()
         return 1
     if not requirements.is_file():
@@ -72,15 +84,17 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
 
-    wheel_count = len(list(wheels.glob("*.whl")))
-    print(f"离线轮子：{wheel_count} 个")
+    wheel_count = sum(len(list(path.glob("*.whl"))) for path in wheel_dirs)
+    print(f"离线轮子：{wheel_count} 个（目录：{', '.join(str(item.name) for item in wheel_dirs)}）")
     if wheel_count == 0:
-        print("[x] offline-wheels 目录是空的，请重新解压轮子包。")
+        print("[x] 离线轮子目录是空的，请重新解压轮子包。")
         pause()
         return 1
 
-    cmd = [str(python), "-m", "pip", "install", "--no-index",
-           "--find-links", str(wheels), "-r", str(requirements)]
+    cmd = [str(python), "-m", "pip", "install", "--no-index"]
+    for path in wheel_dirs:
+        cmd += ["--find-links", str(path)]
+    cmd += ["-r", str(requirements)]
     print("\n将执行：")
     print("  " + " ".join(cmd))
     if "--dry-run" in sys.argv:

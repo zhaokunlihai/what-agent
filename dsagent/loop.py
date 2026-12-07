@@ -31,12 +31,21 @@ from .compact import (
     schema_tokens,
 )
 from .config import Config
-from .context import load_memory, workspace_snapshot
+from .context import (
+    invalidate_workspace_snapshot,
+    load_memory,
+    workspace_snapshot,
+)
 from .images import sanitize_for_log, strip_images_for_state
 from .llm import LLM, LLMStreamError
 from .history import repair_tool_pairs
 from .mcp_client import MCPManager
 from .prompt import build_system_prompt
+from .speed import (
+    plain_answer_budget,
+    select_tool_schemas,
+    trim_old_tool_outputs,
+)
 from .skills import (
     BUILTIN_SKILLS_DIR,
     discover_skills,
@@ -44,6 +53,7 @@ from .skills import (
     render_skill_for_model,
 )
 from .tools import (
+    CHUNK_WRITE_HINT,
     NEEDS_APPROVAL,
     PARALLEL_TASK_TOOL,
     TASK_TOOL,
@@ -59,6 +69,25 @@ from .ui import UI
 
 # 这些工具是只读的，可以在同一轮里并行执行
 PARALLEL_SAFE = {"read_file", "list_files", "grep"}
+
+# v67 提速：内置工具名集合。只有内置工具参与“按需暴露”筛选，
+# TASK_TOOL / PARALLEL_TASK_TOOL / MCP 工具是能力级工具，任何一步都保留。
+_BUILTIN_TOOL_NAMES = frozenset(
+    schema["function"]["name"] for schema in TOOL_SCHEMAS
+)
+
+# v67 提速：这些工具执行成功后可能改变工作区内容 → 立即失效 snapshot 缓存，
+# 让下一轮 prompt 立刻看到新文件（不用等 5s TTL）。
+_SNAPSHOT_INVALIDATING_TOOLS = frozenset({
+    "write_file",
+    "append_file",
+    "edit_file",
+    "merge_files",
+    "fill_template",
+    "pdf_merge",
+    "run_shell",
+    "remember",
+})
 
 # 模型“说了不做”的典型措辞（回合结束但任务其实没完成）
 _FUTURE_HINTS = (
@@ -117,6 +146,7 @@ class Agent:
         self.tool_schemas = self._build_tool_schemas()
         self._all_tool_schemas = list(self.tool_schemas)
         self._parallel_allowed = False
+        self._turn_user_text = ""  # 本轮用户输入原文（schema 按需暴露的关键词匹配用）
 
         tool_names = [t["function"]["name"] for t in self.tool_schemas]
         self._has_subagent = "task" in tool_names
@@ -175,14 +205,36 @@ class Agent:
         )
 
     # ------------------------------------------------------------------ 工具集
-    def _build_tool_schemas(self) -> list[dict]:
-        schemas = list(TOOL_SCHEMAS)
+    def _build_tool_schemas(
+        self,
+        *,
+        step: int = 2,
+        user_text: str = "",
+        include_parallel: bool = True,
+    ) -> list[dict]:
+        """构建本步暴露给模型的工具 schema（v67 提速：按需暴露）。
+
+        - 内置工具（TOOL_SCHEMAS）交给 speed.select_tool_schemas：首步只给 8 个核心
+          工具，step>=2 或用户文本命中 pdf/ocr/office/template/merge/archive/image/
+          skill/history/remote 等关键词时扩展（减少首轮请求体积）；
+        - TASK_TOOL / PARALLEL_TASK_TOOL / MCP 工具是能力级工具，任何一步都保留；
+        - 默认 step=2 → 全量（Agent 初始化、会话日志用）。
+        """
+        schemas: list[dict] = list(TOOL_SCHEMAS)
         if self.depth < self.cfg.max_subagent_depth:
             schemas.append(TASK_TOOL)
-            schemas.append(PARALLEL_TASK_TOOL)
+            if include_parallel:
+                schemas.append(PARALLEL_TASK_TOOL)
         if self.mcp is not None:
             schemas.extend(self.mcp.schemas())
-        return schemas
+        builtin: list[dict] = []
+        extras: list[dict] = []
+        for schema in schemas:
+            if schema["function"]["name"] in _BUILTIN_TOOL_NAMES:
+                builtin.append(schema)
+            else:
+                extras.append(schema)
+        return select_tool_schemas(builtin, step=step, user_text=user_text) + extras
 
     # ------------------------------------------------------------------ 环境感知
     def _refresh_context(self) -> None:
@@ -503,12 +555,15 @@ class Agent:
         )
         self._parallel_allowed = bool(_re.search(
             r"并行|同时派|同时跑|同时执行|一起派|一起跑|parallel", _text, _re.IGNORECASE))
-        if self._parallel_allowed and self.depth < self.cfg.max_subagent_depth:
-            self.tool_schemas = [s for s in self._all_tool_schemas
-                                 if s["function"]["name"] != "task_parallel"] + [PARALLEL_TASK_TOOL]
-        else:
-            self.tool_schemas = [s for s in self._all_tool_schemas
-                                 if s["function"]["name"] != "task_parallel"]
+        self._turn_user_text = _text
+        # v67 提速：首步只暴露核心工具；step>=2 或命中关键词时在 _run_turn_loop 里逐步扩展
+        self.tool_schemas = self._build_tool_schemas(
+            step=1,
+            user_text=_text,
+            include_parallel=(
+                self._parallel_allowed and self.depth < self.cfg.max_subagent_depth
+            ),
+        )
         started = time.monotonic()
 
         user_input = self._with_multi_question_hint(user_input)
@@ -526,6 +581,17 @@ class Agent:
         if fixed_pairs:
             self.ui.warn("检测到上次中断遗留的不完整工具调用，已自动补齐/清理历史")
             self._log({"type": "repair_tool_pairs"})
+        # v67 提速：每轮请求前软裁剪旧工具输出（>24 条时只留最近 6 条全文，
+        # 更早的转短摘要占位）。只替换 content、不删除/重排消息，所以
+        # assistant.tool_calls 与 tool.tool_call_id 的配对不受影响。
+        self.messages, trimmed_old_outputs = trim_old_tool_outputs(self.messages)
+        if trimmed_old_outputs:
+            self.ui.info(
+                f"已软裁剪 {trimmed_old_outputs} 条较早的工具输出（保留最近 6 条全文）"
+            )
+            self._log(
+                {"type": "trim_old_tool_outputs", "removed": trimmed_old_outputs}
+            )
         self.messages.append({"role": "user", "content": user_input})
         self._log({"role": "user", "content": sanitize_for_log(user_input)})
         try:
@@ -736,6 +802,15 @@ class Agent:
 
         for step in range(1, self.cfg.max_steps + 1):
             self._turn_steps += 1
+            # v67 提速：按步数逐步扩展工具 schema（首步核心集 → step>=2 全量）
+            self.tool_schemas = self._build_tool_schemas(
+                step=self._turn_steps,
+                user_text=self._turn_user_text,
+                include_parallel=(
+                    self._parallel_allowed
+                    and self.depth < self.cfg.max_subagent_depth
+                ),
+            )
             if self.cancel_event.is_set():
                 self._end_reason = "cancelled"
                 self.ui.warn("任务已停止（用户中断）")
@@ -754,6 +829,7 @@ class Agent:
             }
             normalized: list[dict[str, Any]] = []
             argument_errors: dict[str, str] = {}
+            truncated_call_ids: set[str] = set()
             for i, call in enumerate(raw_calls):
                 call_id = call.get("id") or f"call_{self.depth}_{step}_{i}"
                 # 规范化参数：模型偶尔输出带原始换行/</parameter> 的非法 JSON，
@@ -771,6 +847,9 @@ class Agent:
                 )
                 if arg_error:
                     argument_errors[call_id] = arg_error
+                    # finish_reason=length 且参数修不好 → 这次调用十有八九被长度上限截断了
+                    if truncated:
+                        truncated_call_ids.add(call_id)
                     self._log(
                         {
                             "type": "arguments_repaired",
@@ -779,6 +858,21 @@ class Agent:
                             "canonical": canonical,
                         }
                     )
+                else:
+                    # 原始参数是非法 JSON、修复后可用：记录一次（方便排查模型输出质量）
+                    original = call.get("arguments")
+                    if isinstance(original, str) and original.strip():
+                        try:
+                            json.loads(original)
+                        except json.JSONDecodeError:
+                            self._log(
+                                {
+                                    "type": "arguments_repaired",
+                                    "tool": call["name"],
+                                    "repaired": True,
+                                    "canonical": canonical,
+                                }
+                            )
             if normalized:
                 assistant_msg["tool_calls"] = normalized
                 self._turn_tool_calls += len(normalized)
@@ -791,6 +885,22 @@ class Agent:
                     "tool_calls": normalized or None,
                 }
             )
+            if truncated and raw_calls:
+                # 输出被长度上限截断时，记录哪些工具调用参数不完整（供排查/回放）
+                self._log(
+                    {
+                        "type": "truncated_tool_call",
+                        "finish_reason": finish_reason,
+                        "tools": [call["function"]["name"] for call in normalized],
+                        "incomplete": [
+                            call["function"]["name"]
+                            for call in normalized
+                            if call["id"] in truncated_call_ids
+                        ],
+                        "skipped": len(truncated_call_ids),
+                        "count": len(normalized),
+                    }
+                )
             self.save_state()
 
             if not normalized:
@@ -872,14 +982,23 @@ class Agent:
 
                 if call["id"] in argument_errors:
                     # 参数彻底修不好：不执行工具，但把错误作为工具结果回灌（历史仍是合法 JSON）
-                    message = (
-                        f"错误：工具参数不是合法 JSON，已跳过执行。{argument_errors[call['id']]}"
-                    )
+                    if call["id"] in truncated_call_ids:
+                        message = (
+                            f"错误：{CHUNK_WRITE_HINT}。"
+                            "这次工具调用参数不完整，已被跳过执行；请分块重发。"
+                            f"（{argument_errors[call['id']]}）"
+                        )
+                    else:
+                        message = (
+                            "错误：工具参数不是合法 JSON，已跳过执行。"
+                            f"{argument_errors[call['id']]}"
+                        )
                     self.ui.tool_start(name, _short(raw_args))
                     self.ui.tool_result(False, _short(message))
                     self._log(
                         {"type": "tool_call", "name": name, "arguments": raw_args,
-                         "skipped": True}
+                         "skipped": True,
+                         "truncated": call["id"] in truncated_call_ids}
                     )
                     self.messages.append(
                         {"role": "tool", "tool_call_id": call["id"], "content": message}
@@ -985,10 +1104,39 @@ class Agent:
                     last_reminder_step = step
 
             if truncated:
-                self._inject_reminder(
-                    "上一次输出在长度上限处被截断，工具参数或内容可能不完整。"
-                    "请确认后重新输出完整参数；长文档分块写（每块 ≤2000 字）。"
-                )
+                incomplete_names = [
+                    call["function"]["name"]
+                    for call in normalized
+                    if call["id"] in truncated_call_ids
+                ]
+                if incomplete_names and self._auto_advance_used < self.cfg.auto_advance:
+                    # 被截断的工具调用已跳过：计入自动接力额度，提示分块写后重试
+                    self._auto_advance_used += 1
+                    self.ui.warn(
+                        "工具参数被长度上限截断，自动接力 "
+                        f"{self._auto_advance_used}/{self.cfg.auto_advance}…"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[自动接力] 上一次的 "
+                                + "、".join(incomplete_names)
+                                + " 调用因输出被长度上限截断，参数不完整，已被跳过执行。"
+                                + CHUNK_WRITE_HINT
+                                + "。请重新发起调用：write_file 写首块，"
+                                "后续用 append_file 追加，每块 ≤2000 字。"
+                            ),
+                        }
+                    )
+                    self._log(
+                        {"role": "user", "content": "[自动接力] 工具参数被截断，分块写重试"}
+                    )
+                elif not incomplete_names:
+                    self._inject_reminder(
+                        "上一次输出在长度上限处被截断，工具参数或内容可能不完整。"
+                        "请确认后重新输出完整参数；长文档分块写（每块 ≤2000 字）。"
+                    )
 
             self.save_state()
             if usage:
@@ -1052,10 +1200,20 @@ class Agent:
 
     def _call_model(self) -> tuple[dict[str, Any], dict[str, int]]:
         repaired_once = False
+        # v67 提速：首步通常是普通问答/规划，用 plain_answer_budget 限制 max_tokens
+        # （结论先行、少啰嗦）；一旦进入工具步（step>=2）恢复 cfg.max_tokens 全量。
+        # DSAGENT_NO_PLAIN_BUDGET=1 时 plain_answer_budget 会直接返回 cfg.max_tokens。
+        call_max_tokens = (
+            plain_answer_budget(self.cfg)
+            if self._turn_steps == 1
+            else self.cfg.max_tokens
+        )
         while True:
             final: dict[str, Any] = {}
             try:
-                for event in self.llm.stream(self.messages, self.tool_schemas):
+                for event in self.llm.stream(
+                    self.messages, self.tool_schemas, max_tokens=call_max_tokens
+                ):
                     etype = event["type"]
                     if etype == "text":
                         self.ui.text_stream(event["text"])
@@ -1221,6 +1379,10 @@ class Agent:
             return ok, output
 
         ok, output, cached = self._execute_with_cache(name, args)
+        if ok and name in _SNAPSHOT_INVALIDATING_TOOLS:
+            # v67 提速：工作区内容已改变，立即失效快照缓存（不必等 5s TTL），
+            # 保证下一轮 system prompt 立刻反映新文件/新目录。
+            invalidate_workspace_snapshot(self.cfg.workspace)
         self.ui.tool_result(ok, _short(output) + ("（缓存命中）" if cached else ""))
         return ok, output
 

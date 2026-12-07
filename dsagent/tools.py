@@ -1386,17 +1386,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": (
-                "读取文本文件（带行号）。大文件（>500 行或 >200KB）不传 offset 时，"
-                "自动返回结构索引 + 第一段 + 下一段 offset，按提示分段读，不会一次灌满上下文。"
-                "Python 文件会列出 class/def 行号，Markdown 列出标题。"
-            ),
+            "description": "读文本文件（带行号）。大文件自动给结构索引+首段+下一段 offset，分段读省 token。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
-                    "offset": {"type": "integer", "description": "起始行号，从 1 开始；0/不传=自动（大文件先给概览）"},
-                    "limit": {"type": "integer", "description": "最多读多少行；不传=自动（默认 300 行/段，上限 2000）"},
+                    "path": {"type": "string", "description": "文件路径"},
+                    "offset": {"type": "integer", "description": "起始行号（1 起；0=自动）"},
+                    "limit": {"type": "integer", "description": "每段行数，默认 300"},
                 },
                 "required": ["path"],
             },
@@ -1406,12 +1402,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "把内容写入文件（会创建父目录；同路径已存在则覆盖）。新建文件用这个。",
+            "description": "写文件（覆盖；自动建父目录）。新建文件用这个。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
-                    "content": {"type": "string", "description": "要写入的完整内容"},
+                    "path": {"type": "string", "description": "文件路径"},
+                    "content": {"type": "string", "description": "完整内容"},
                 },
                 "required": ["path", "content"],
             },
@@ -1421,15 +1417,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "append_file",
-            "description": (
-                "在文件末尾追加内容（文件不存在会新建）。**长文档分块写时用**："
-                "首块 write_file，后续每块 append_file，避免一次输出太长被网络/网关中断。"
-            ),
+            "description": "文件末尾追加（不存在会新建）。**长文档分块写时用**：首块 write_file，后续 append_file。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
-                    "content": {"type": "string", "description": "要追加的内容（建议每块 ≤2000 字）"},
+                    "path": {"type": "string", "description": "文件路径"},
+                    "content": {"type": "string", "description": "追加内容（每块 ≤2000 字）"},
                 },
                 "required": ["path", "content"],
             },
@@ -1439,14 +1432,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "在文件里做精确字符串替换。old_string 必须在文件中唯一出现（除非 replace_all=true）。修改已有文件优先用它。",
+            "description": "精确字符串替换；old_string 必须在文件里唯一（除非 replace_all=true）。改已有文件优先用它。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "文件路径"},
-                    "old_string": {"type": "string", "description": "要被替换的原文（必须与文件内容完全一致，含缩进）"},
-                    "new_string": {"type": "string", "description": "替换成的新内容（可为空字符串表示删除）"},
-                    "replace_all": {"type": "boolean", "description": "是否替换所有出现，默认 false"},
+                    "old_string": {"type": "string", "description": "被替换原文（须唯一，含缩进）"},
+                    "new_string": {"type": "string", "description": "新内容（空=删除）"},
+                    "replace_all": {"type": "boolean", "description": "替换全部，默认 false"},
                 },
                 "required": ["path", "old_string", "new_string"],
             },
@@ -1456,13 +1449,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "列出目录下的文件（glob 模式），返回相对路径和大小。默认递归全部文件。",
+            "description": "列目录文件（glob），返回相对路径和大小，默认递归全部。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径，默认当前目录"},
-                    "pattern": {"type": "string", "description": "glob 模式，默认 **/*；例如 *.py 或 src/**/*.md"},
-                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 200"},
+                    "path": {"type": "string", "description": "目录，默认当前"},
+                    "pattern": {"type": "string", "description": "glob，如 *.py"},
+                    "max_results": {"type": "integer", "description": "上限，默认 200"},
                 },
             },
         },
@@ -1471,15 +1464,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "grep",
-            "description": "在文件内容里做正则搜索，返回 文件:行号: 内容。适合找定义、找引用。",
+            "description": "正则搜索文件内容，返回 文件:行号:内容。适合找定义、找引用。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "正则表达式"},
-                    "path": {"type": "string", "description": "搜索起点（目录或文件），默认当前目录"},
-                    "include": {"type": "string", "description": "文件名过滤 glob，默认 *；例如 *.py"},
-                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 80"},
-                    "ignore_case": {"type": "boolean", "description": "是否忽略大小写，默认 false"},
+                    "path": {"type": "string", "description": "起点（目录或文件）"},
+                    "include": {"type": "string", "description": "文件名过滤，如 *.py"},
+                    "max_results": {"type": "integer", "description": "默认 80"},
+                    "ignore_case": {"type": "boolean", "description": "忽略大小写，默认 false"},
                 },
                 "required": ["pattern"],
             },
@@ -1489,31 +1482,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_pdf",
-            "description": (
-                "读取 PDF 文件。会自动抽取文本层；对扫描件、截图、图表等图片型页面，"
-                "会把整页渲染成图片直接给你看（你能看到图里的文字、数字、表格和走势）。"
-                "适合读研报、基金经理观点、周报、扫描件。大 PDF 用 pages 参数分段读。"
-            ),
+            "description": "读 PDF：有文本层抽文本；扫描件/图表页渲染成图片给多模态模型看；大 PDF 用 pages 分段。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "PDF 文件路径（相对工作目录）"},
-                    "pages": {
-                        "type": "string",
-                        "description": "页码范围：all（默认）/ 1 / 1-3 / 1,3,5 / 2-4,7",
-                    },
+                    "path": {"type": "string", "description": "PDF 路径"},
+                    "pages": {"type": "string", "description": "all/1/1-3/1,3,5"},
                     "mode": {
                         "type": "string",
                         "enum": ["outline", "auto", "text", "images"],
-                        "description": (
-                            "outline=只给每页字数/图片数/首行（省 token，大 PDF 先看结构）；"
-                            "auto=有文本抽文本、图片页渲染（默认）；text=只抽文本；images=每页都渲染成图片"
-                        ),
+                        "description": "outline=结构省 token；auto=默认；text=纯文本；images=每页渲染",
                     },
-                    "max_images": {
-                        "type": "integer",
-                        "description": "最多渲染几张页面图片，默认 4，上限 12",
-                    },
+                    "max_images": {"type": "integer", "description": "最多渲染页数，默认 4"},
                 },
                 "required": ["path"],
             },
@@ -1523,19 +1503,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_files",
-            "description": (
-                "按文件名找文件（支持 * 通配）。有深度限制（默认 4 层）和时间预算（默认 15 秒），"
-                "避免全盘递归卡死。找 D 盘/大目录里的文件必须用它，不要用 run_shell 做递归搜索。"
-                "找不到时它会告诉你原因（太深/太大），此时应向用户要具体路径。"
-            ),
+            "description": "按文件名找文件（支持 *），有深度/时间预算防全盘递归卡死。找 D 盘/大目录用它，别用 shell 递归。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "文件名模式，如 *Hive*.pptx 或 第7章*"},
-                    "path": {"type": "string", "description": "搜索起点目录，默认当前工作目录；搜 D 盘就填 D:\\"},
-                    "max_depth": {"type": "integer", "description": "最大目录深度，默认 4，最大 12"},
-                    "timeout": {"type": "integer", "description": "时间预算（秒），默认 15，最大 120"},
-                    "max_results": {"type": "integer", "description": "最多返回多少条，默认 20"},
+                    "pattern": {"type": "string", "description": "如 *Hive*.pptx"},
+                    "path": {"type": "string", "description": "起点，默认工作目录；搜 D 盘填 D:\\\\"},
+                    "max_depth": {"type": "integer", "description": "默认 4"},
+                    "timeout": {"type": "integer", "description": "秒，默认 15"},
+                    "max_results": {"type": "integer", "description": "默认 20"},
                 },
                 "required": ["pattern"],
             },
@@ -1545,24 +1521,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_office",
-            "description": (
-                "读 Office 文件：.pptx / .docx / .xlsx。默认 mode='outline' 只给结构"
-                "（页标题、标题层级、表头、行数），省 token；确认要看内容后再用 mode='full'。"
-                "PPT 按页标注；图片只计数。内容过长会截断。"
-            ),
+            "description": "读 .pptx/.docx/.xlsx：默认 outline 只看结构省 token；看内容用 full；charts 只读图表数据。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（.pptx/.docx/.xlsx）"},
+                    "path": {"type": "string", "description": ".pptx/.docx/.xlsx 路径"},
                     "mode": {
                         "type": "string",
                         "enum": ["outline", "full", "charts"],
-                        "description": "outline=先看结构（默认）；full=读全文；charts=只读图表数据（PPT/Word/Excel 图表转数据表）",
+                        "description": "outline=结构（默认）/full=全文/charts=图表",
                     },
-                    "max_slides": {"type": "integer", "description": "PPT 最多读多少页，默认 60"},
-                    "max_rows": {"type": "integer", "description": "Excel 每个表最多读多少行，默认 300"},
-                    "start_slide": {"type": "integer", "description": "PPT 从第几页开始读（分段读用），默认 1"},
-                    "start_row": {"type": "integer", "description": "Excel 从第几行开始读（分段读用），默认 1"},
+                    "max_slides": {"type": "integer", "description": "PPT 默认 60"},
+                    "max_rows": {"type": "integer", "description": "Excel 默认 300"},
+                    "start_slide": {"type": "integer", "description": "起始页，默认 1"},
+                    "start_row": {"type": "integer", "description": "起始行，默认 1"},
                 },
                 "required": ["path"],
             },
@@ -1572,25 +1544,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "todo_write",
-            "description": (
-                "更新任务清单（计划/进度）。复杂任务（3 步以上）先用它列清单；"
-                "每完成一项就更新状态；清单里还有未 completed 项时不要结束回合。"
-                "简单一问一答不用。"
-            ),
+            "description": "更新任务清单（覆盖式）。复杂任务先列清单，每完成一项更新；还有未完成项不要结束回合。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "todos": {
                         "type": "array",
-                        "description": "完整清单（覆盖式更新），每项 {task, status}",
+                        "description": "每项 {task, status}；status=pending/in_progress/completed",
                         "items": {
                             "type": ["object", "string"],
                             "properties": {
-                                "task": {"type": "string", "description": "要做什么"},
-                                "status": {
-                                    "type": "string",
-                                    "description": "pending / in_progress / completed（写错会自动纠正或提示）",
-                                },
+                                "task": {"type": "string"},
+                                "status": {"type": "string"},
                             },
                             "required": ["task"],
                         },
@@ -1604,17 +1569,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_archive",
-            "description": (
-                "读取压缩包（.zip/.tar/.tar.gz/.tgz）：action='list' 列内部文件（含大小），"
-                "action='read' 读其中单个文本文件，不用先解压。7z/rar 需先用系统工具解开。"
-            ),
+            "description": "读压缩包（.zip/.tar/.tar.gz/.tgz）：list 列文件、read 读内部文本，不用先解压。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "压缩包路径"},
-                    "action": {"type": "string", "enum": ["list", "read"], "description": "list=列目录（默认）；read=读文件"},
-                    "member": {"type": "string", "description": "action='read' 时要读的文件名（可用后缀匹配）"},
-                    "max_bytes": {"type": "integer", "description": "读文件的最大字节数，默认 200000"},
+                    "action": {"type": "string", "enum": ["list", "read"], "description": "list（默认）/read"},
+                    "member": {"type": "string", "description": "read 的文件名"},
+                    "max_bytes": {"type": "integer", "description": "默认 200000"},
                 },
                 "required": ["path"],
             },
@@ -1624,14 +1586,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "load_skill",
-            "description": (
-                "读取某个技能的完整说明书（步骤、字段、检查清单、红线）。"
-                "当任务匹配「可用技能」目录里的某一项时，必须先加载它再动手。"
-            ),
+            "description": "读技能完整说明书（步骤/字段/检查清单）。任务匹配技能目录时必须先加载再动手。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "技能名（见技能目录）"}
+                    "name": {"type": "string", "description": "技能名"}
                 },
                 "required": ["name"],
             },
@@ -1641,7 +1600,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_skills",
-            "description": "列出所有可用技能及其适用场景和文件路径。",
+            "description": "列出可用技能、适用场景和路径。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -1649,18 +1608,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": (
-                "把**长期有效**的约定写进 AGENTS.md（以后每次会话自动加载）。"
-                "适用：用户偏好（语言/风格/路径习惯）、项目规范、环境特殊点（比如'单位内网只能用 PowerShell 5.1'）、"
-                "踩过的坑。不要记一次性任务细节或临时状态。"
-            ),
+            "description": "把长期有效的约定写进 AGENTS.md（用户偏好/项目规范/环境坑），不记一次性任务细节。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "note": {
-                        "type": "string",
-                        "description": "一句话写清楚要记住的约定（不超过 500 字）",
-                    }
+                    "note": {"type": "string", "description": "一句话约定（≤500 字）"}
                 },
                 "required": ["note"],
             },
@@ -1670,14 +1622,136 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "执行 Shell 命令并返回 stdout/stderr 和退出码。Windows 上是 PowerShell 语法。用于跑测试、查环境、构建等。",
+            "description": "执行 Shell 命令（Windows 用 PowerShell），返回 stdout/stderr 和退出码。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要执行的命令"},
-                    "timeout": {"type": "integer", "description": "超时秒数，默认 120，最大 1800"},
+                    "timeout": {"type": "integer", "description": "秒，默认 120"},
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "history_search",
+            "description": "在当前会话历史里检索更早的细节（原话/数字/路径/结论）；压缩后看不到的用它，不要编造。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "关键词"},
+                    "limit": {"type": "integer", "description": "默认 8"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fill_template",
+            "description": "用键值数据填充 Word/Excel 模板里的 {{占位符}}，保留样式另存。先用 read_office 看占位符名。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "template": {"type": "string", "description": "模板路径"},
+                    "output": {"type": "string", "description": "输出路径（后缀同模板）"},
+                    "data": {"type": "object", "description": "占位符键值对"},
+                    "overwrite": {"type": "boolean", "description": "覆盖，默认 false"},
+                },
+                "required": ["template", "output", "data"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_image",
+            "description": "读本地图片交给多模态模型看（文字/表格/印章）；多张用逗号分隔，最多 4 张。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "图片路径，可逗号分隔"},
+                    "max_images": {"type": "integer", "description": "默认 4"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "merge_files",
+            "description": "按顺序合并多个文件（.md/.txt 拼接可加标题；.docx 保留格式）。并行子 agent 各自写完后用它合并。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "inputs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "文件路径（按顺序）",
+                    },
+                    "output": {"type": "string", "description": "输出路径"},
+                    "with_headers": {"type": "boolean", "description": "加文件标题，默认 true"},
+                    "overwrite": {"type": "boolean", "description": "覆盖，默认 false"},
+                },
+                "required": ["inputs", "output"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pdf_tables",
+            "description": "抽 PDF 表格（pdfplumber），返回 Markdown 预览并另存 Excel；扫描件改用 read_pdf 渲染。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "PDF 路径"},
+                    "pages": {"type": "string", "description": "all/1-3/1,3,5"},
+                    "output": {"type": "string", "description": "输出 Excel（可选）"},
+                    "max_tables": {"type": "integer", "description": "默认 30"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pdf_merge",
+            "description": "把多个 PDF 按顺序合并成一个。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "inputs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "PDF 路径（按顺序）",
+                    },
+                    "output": {"type": "string", "description": "输出 PDF 路径"},
+                    "overwrite": {"type": "boolean", "description": "覆盖"},
+                },
+                "required": ["inputs", "output"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ocr",
+            "description": "离线 OCR（rapidocr，本地 CPU）：扫描件/PDF/文件夹 → 文字 Markdown，适合批量入库。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "图片/PDF/文件夹"},
+                    "pages": {"type": "string", "description": "默认 all"},
+                    "output": {"type": "string", "description": "md 路径（可选）"},
+                    "max_files": {"type": "integer", "description": "默认 10"},
+                },
+                "required": ["path"],
             },
         },
     },
@@ -1687,24 +1761,12 @@ TASK_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "task",
-        "description": (
-            "把一个自包含的子任务交给子 agent 执行。子 agent 有独立上下文和自己的工具，"
-            "会自己计划、调工具、验证，最后只把结论返回给你。"
-            "适合：调研搜索、独立的多步改造、可以拆开的子任务。"
-            "注意：子 agent 看不到我们现在的对话，prompt 必须自包含且写清验收标准；"
-            "一两步就能做完的小事不要用它。"
-        ),
+        "description": "把自包含子任务交给子 agent（独立上下文和工具，只回结论）。prompt 须自包含+验收标准；小事别用。",
         "parameters": {
             "type": "object",
             "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "3-8 个字的任务标签，用于界面展示",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "给子 agent 的完整任务说明（自包含），包括背景、要做什么、做完怎么验证",
-                },
+                "description": {"type": "string", "description": "3-8 字标签"},
+                "prompt": {"type": "string", "description": "自包含说明（背景/做什么/怎么验证）"},
             },
             "required": ["prompt"],
         },
@@ -1716,22 +1778,18 @@ PARALLEL_TASK_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "task_parallel",
-        "description": (
-            "【仅当用户在本轮明确要求“并行”时才使用】一次派出最多 6 个互相独立的子 agent 同时执行。"
-            "每个子任务必须没有先后依赖、不写同一个文件。"
-            "有依赖的任务请改用 task 串行执行；普通情况一律用 task。"
-        ),
+        "description": "【仅当用户明确要求并行】一次派最多 6 个独立子 agent；有依赖或写同一文件用 task 串行。",
         "parameters": {
             "type": "object",
             "properties": {
                 "tasks": {
                     "type": "array",
-                    "description": "最多 6 个互相独立的子任务",
+                    "description": "最多 6 个独立子任务",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "description": {"type": "string", "description": "3-8 个字的任务标签"},
-                            "prompt": {"type": "string", "description": "给子 agent 的完整自包含任务说明"},
+                            "description": {"type": "string", "description": "3-8 字标签"},
+                            "prompt": {"type": "string", "description": "自包含任务说明"},
                         },
                         "required": ["prompt"],
                     },
@@ -2107,151 +2165,6 @@ def tool_history_search(ctx: ToolContext, query: str, limit: int = 8) -> str:
     return "\n".join(lines)
 
 
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "history_search",
-        "description": (
-            "在当前会话的历史记录(.jsonl)里检索更早的对话细节。"
-            "上下文压缩后你只能看到摘要+最近消息；需要更早的原话、数字、文件路径、结论时用它，"
-            "不要凭印象编造。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "检索关键词，如文件名、数字、结论"},
-                "limit": {"type": "integer", "description": "最多返回几条，默认 8"},
-            },
-            "required": ["query"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "fill_template",
-        "description": (
-            "用键值数据填充 Word(.docx)/Excel(.xlsx) 模板中的 {{占位符}}，保留模板样式，另存为新文件。"
-            "正式报告/台账优先用模板填充，比让模型自由生成 Word/Excel 稳定得多。"
-            "先用 read_office 查看模板里的占位符名字。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "template": {"type": "string", "description": "模板文件路径"},
-                "output": {"type": "string", "description": "输出文件路径（后缀与模板一致）"},
-                "data": {"type": "object", "description": "占位符键值对，如 {\"name\": \"张三\", \"amount\": 100}"},
-                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖，默认 false"},
-            },
-            "required": ["template", "output", "data"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "read_image",
-        "description": (
-            "读取本地图片（截图、扫描件、照片）并直接交给多模态模型查看，"
-            "用来识别图片里的文字、表格、数字、印章等。"
-            "path 支持一次传多张（用逗号/分号分隔），最多 4 张。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "图片路径，多张用逗号分隔"},
-                "max_images": {"type": "integer", "description": "最多读取几张，默认 4"},
-            },
-            "required": ["path"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "merge_files",
-        "description": (
-            "按给定顺序把多个文件合并成一个。并行子 agent 的正确做法："
-            "每个子 agent 只写自己的独立文件，全部完成后再用本工具按顺序合并。"
-            "支持 .md/.txt（文本拼接，可加文件标题）和 .docx（保留内容与格式）。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "inputs": {"type": "array", "items": {"type": "string"},
-                           "description": "要合并的文件路径，按期望顺序排列"},
-                "output": {"type": "string", "description": "合并后的输出文件路径"},
-                "with_headers": {"type": "boolean", "description": "是否给每段加文件名标题，默认 true"},
-                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖，默认 false"},
-            },
-            "required": ["inputs", "output"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "pdf_tables",
-        "description": (
-            "抽取 PDF 里的表格（pdfplumber）。适合有表格线的研报/清单/台账；"
-            "返回 Markdown 预览并另存 Excel。扫描件没有文字层，请改用 read_pdf 渲染给多模态模型。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "PDF 文件路径"},
-                "pages": {"type": "string", "description": "页码范围，all/1-3/1,3,5"},
-                "output": {"type": "string", "description": "输出 Excel 路径（可选，默认 output/pdf_tables/）"},
-                "max_tables": {"type": "integer", "description": "最多抽几个表，默认 30"},
-            },
-            "required": ["path"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "pdf_merge",
-        "description": "把多个 PDF 按顺序合并成一个 PDF。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "inputs": {"type": "array", "items": {"type": "string"},
-                           "description": "要合并的 PDF 路径（按顺序）"},
-                "output": {"type": "string", "description": "输出 PDF 路径"},
-                "overwrite": {"type": "boolean", "description": "输出已存在时是否覆盖"},
-            },
-            "required": ["inputs", "output"],
-        },
-    },
-})
-
-TOOL_SCHEMAS.append({
-    "type": "function",
-    "function": {
-        "name": "ocr",
-        "description": (
-            "离线 OCR（rapidocr，本地 CPU）：把扫描件图片/PDF/文件夹识别成文字并保存 Markdown。"
-            "适合批量扫描件、需要把文字入库/检索的场景；比让多模态模型逐页看更省 token。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "图片、PDF 或文件夹路径"},
-                "pages": {"type": "string", "description": "PDF 页码范围：all/1-3/1,3,5，默认 all"},
-                "output": {"type": "string", "description": "输出 md 路径（可选，默认 output/ocr/）"},
-                "max_files": {"type": "integer", "description": "文件夹批量时最多处理几个文件，默认 10"},
-            },
-            "required": ["path"],
-        },
-    },
-})
-
 # 需要用户确认的工具
 NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files", "pdf_tables", "pdf_merge", "ocr"}
 
@@ -2292,6 +2205,20 @@ _TOOL_MARKERS = (
     "<function=",
     "<|endoftext|>",
     "<|im_end|>",
+    "<|python_tag|>",
+    "<|tool_call|>",
+    "</tool_response>",
+    "<tool_response>",
+)
+
+# 长内容分块写的统一提示（截断检测 / 参数修复失败时都复用它）
+CHUNK_WRITE_HINT = (
+    "输出被长度上限截断：长内容请分块写（write_file 写首块 + append_file 追加，每块≤2000字），"
+    "不要一次输出全文"
+)
+
+_TRUNCATED_ARGUMENT_HINT = (
+    "参数疑似截断（引号/括号未闭合，常见于被长度上限截断）。" + CHUNK_WRITE_HINT + "。"
 )
 
 
@@ -2333,6 +2260,179 @@ def _escape_control_chars_in_strings(text: str) -> str:
     return "".join(out)
 
 
+def _extract_json_object(text: str) -> str | None:
+    """从夹带说明文字的输出里截出第一个完整的 JSON 对象（字符串感知）。"""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return None
+
+
+def _normalize_fullwidth(text: str) -> str:
+    """全角引号/花括号 → 半角（模型在中文语境下很常见）。"""
+    for source, target in (
+        ("“", '"'),
+        ("”", '"'),
+        ("‘", "'"),
+        ("’", "'"),
+        ("｛", "{"),
+        ("｝", "}"),
+    ):
+        text = text.replace(source, target)
+    return text
+
+
+def _replace_single_quotes(text: str) -> str:
+    """整段是 Python 单引号字面量时换成 JSON 双引号（不含双引号才安全）。"""
+    if '"' in text:
+        return text
+    return text.replace("'", '"')
+
+
+def _quote_unquoted_keys(text: str) -> str:
+    """给 {path: "a"} 这种未加引号的 key 补引号（只在键位置补，字符串里的不动）。"""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    expect_key = False
+    while index < length:
+        ch = text[index]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            expect_key = False
+            index += 1
+            continue
+        if ch in "{[":
+            stack.append(ch)
+            out.append(ch)
+            expect_key = ch == "{"
+            index += 1
+            continue
+        if ch in "}]":
+            if stack:
+                stack.pop()
+            out.append(ch)
+            expect_key = False
+            index += 1
+            continue
+        if ch == ",":
+            out.append(ch)
+            expect_key = bool(stack and stack[-1] == "{")
+            index += 1
+            continue
+        if expect_key and not ch.isspace():
+            cursor = index
+            while cursor < length:
+                probe = text[cursor]
+                if probe in ':"{}[]' or probe == "'" or probe == ",":
+                    break
+                cursor += 1
+            token = text[index:cursor].strip()
+            if (
+                token
+                and not token.startswith('"')
+                and cursor < length
+                and text[cursor] == ":"
+            ):
+                out.append(json.dumps(token, ensure_ascii=False) + ":")
+                index = cursor + 1
+                expect_key = False
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _loads_lenient(text: str) -> Any:
+    """解析一个值（数组/对象）：JSON 优先，其次 Python 字面量，最后容错尾逗号/全角。"""
+    candidates = [text, re.sub(r",\s*([}\]])", r"\1", text), _normalize_fullwidth(text)]
+    for candidate in candidates:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        except TypeError:
+            continue
+    for candidate in candidates:
+        try:
+            import ast
+
+            return ast.literal_eval(candidate)
+        except (ValueError, SyntaxError):
+            continue
+    return None
+
+
+def _parse_parameter_xml(text: str) -> dict[str, Any] | None:
+    """解析旧式 <parameter name="path">a.txt</parameter> 形式。"""
+    pairs = re.findall(
+        r"<parameter\s+name=[\"']([^\"']+)[\"']\s*>(.*?)</parameter>", text, re.S
+    )
+    if not pairs:
+        return None
+    data: dict[str, Any] = {}
+    for key, value in pairs:
+        raw = value.strip()
+        data[key.strip()] = _loads_lenient(raw) if raw[:1] in "[{\"'" else raw
+    return data
+
+
+def _looks_truncated(text: str) -> bool:
+    """参数像不像被长度上限截断（括号/引号不配对）。"""
+    cleaned = _strip_tool_markers(text)
+    if cleaned.count("{") != cleaned.count("}"):
+        return True
+    if cleaned.count("[") != cleaned.count("]"):
+        return True
+    quote_count = 0
+    escaped = False
+    for ch in cleaned:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            quote_count += 1
+    return quote_count % 2 == 1
+
+
 def _clean_arguments_dict(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
@@ -2348,18 +2448,33 @@ def repair_arguments(raw: str) -> dict[str, Any] | None:
     if not raw or not raw.strip():
         return {}
     text = raw.strip()
-    if text.startswith("```"):
+    if "```" in text:
         text = "\n".join(
             line for line in text.splitlines() if not line.strip().startswith("```")
         ).strip()
 
-    candidates: list[str] = [text]
     stripped = _strip_tool_markers(text)
-    candidates.append(stripped)
-    candidates.append(_strip_tool_markers(_escape_control_chars_in_strings(stripped)))
-    quoted = stripped.replace("“", '"').replace("”", '"').replace("’", "'")
-    candidates.append(_escape_control_chars_in_strings(quoted))
-    candidates.append(re.sub(r",\s*([}\]])", r"\1", _escape_control_chars_in_strings(quoted)))
+    extracted = _extract_json_object(stripped) or ""
+    candidates: list[str] = []
+
+    def add(candidate: str | None) -> None:
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    for base in (stripped, extracted):
+        if not base:
+            continue
+        add(base)
+        escaped = _escape_control_chars_in_strings(base)
+        add(escaped)
+        quoted = _normalize_fullwidth(escaped)
+        add(quoted)
+        single = _replace_single_quotes(quoted)
+        add(single)
+        add(_quote_unquoted_keys(quoted))
+        add(_quote_unquoted_keys(single))
+        add(re.sub(r",\s*([}\]])", r"\1", quoted))
+        add(re.sub(r",\s*([}\]])", r"\1", _quote_unquoted_keys(single)))
 
     for candidate in candidates:
         try:
@@ -2370,14 +2485,22 @@ def repair_arguments(raw: str) -> dict[str, Any] | None:
         if cleaned is not None:
             return cleaned
 
-    # 单引号字典 / Python 字面量兜底
-    try:
-        import ast
+    xml_data = _parse_parameter_xml(text) or _parse_parameter_xml(stripped)
+    if xml_data:
+        return xml_data
 
-        data = ast.literal_eval(_escape_control_chars_in_strings(stripped))
-    except (ValueError, SyntaxError):
-        return None
-    return _clean_arguments_dict(data)
+    # Python 字面量兜底（单引号、True/False/None）
+    for candidate in candidates[:6]:
+        try:
+            import ast
+
+            data = ast.literal_eval(candidate)
+        except (ValueError, SyntaxError):
+            continue
+        cleaned = _clean_arguments_dict(data)
+        if cleaned is not None:
+            return cleaned
+    return None
 
 
 def coerce_arguments(raw: str) -> tuple[str, str]:
@@ -2398,7 +2521,7 @@ def coerce_arguments(raw: str) -> tuple[str, str]:
 
 
 def parse_arguments(raw: str) -> dict[str, Any]:
-    """解析模型给的 arguments JSON 字符串（带修复：控制字符/模板标签/尾逗号）。"""
+    """解析模型给的 arguments JSON 字符串（带修复：控制字符/模板标签/尾逗号/未加引号 key）。"""
     if not raw or not raw.strip():
         return {}
     try:
@@ -2406,10 +2529,11 @@ def parse_arguments(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError as e:
         repaired = repair_arguments(raw)
         if repaired is None:
+            hint = " " + _TRUNCATED_ARGUMENT_HINT if _looks_truncated(raw) else ""
             raise ToolError(
                 "工具参数不是合法 JSON（自动修复失败）。"
                 f"错误：{e}。原文：{str(raw)[:300]}。"
-                '请输出严格 JSON 对象，字符串里的换行必须写成 \\n。'
+                "请输出严格 JSON 对象，字符串里的换行必须写成 \\n。" + hint
             ) from None
         return repaired
     if not isinstance(data, dict):
@@ -2419,28 +2543,285 @@ def parse_arguments(raw: str) -> dict[str, Any]:
     return cleaned if cleaned is not None else data
 
 
-# 常见字段名误用 → 正确字段名（小模型经常写 file_path / filename / sql_query）
+# 常见路径字段名 → path
+_PATH_ALIASES: dict[str, str] = {
+    "file_path": "path",
+    "filepath": "path",
+    "filename": "path",
+    "file_name": "path",
+    "file": "path",
+    "dir": "path",
+    "directory": "path",
+    "dir_path": "path",
+    "folder": "path",
+    "root": "path",
+}
+
+# 全工具别名表：alias（模型常写错的字段）→ canonical（当前 schema 里的真实参数名）。
+# 方向绝不能反：canonical 必须来自 TOOL_SCHEMAS 的 properties，测试会逐条校验。
 _ARG_ALIASES: dict[str, dict[str, str]] = {
-    "read_file": {"file_path": "path", "filename": "path", "file": "path"},
-    "write_file": {"file_path": "path", "filename": "path", "file": "path"},
-    "append_file": {"file_path": "path", "filename": "path", "file": "path"},
-    "edit_file": {"file_path": "path", "filename": "path", "file": "path"},
-    "read_pdf": {"file_path": "path", "filename": "path", "file": "path"},
-    "read_office": {"file_path": "path", "filename": "path", "file": "path"},
-    "read_archive": {
-        "file_path": "path",
-        "filename": "path",
-        "file": "path",
-        "member_name": "member",
+    "read_file": {
+        **_PATH_ALIASES,
+        "offset_lines": "offset",
+        "start_line": "offset",
+        "max_lines": "limit",
+        "lines": "limit",
     },
-    "find_files": {"file_pattern": "pattern", "keyword": "pattern", "dir": "path", "root": "path"},
-    "list_files": {"dir": "path", "root": "path", "folder": "path"},
-    "grep": {"keyword": "pattern", "search": "pattern", "dir": "path"},
-    "run_shell": {"cmd": "command", "command_line": "command", "shell": "command"},
-    "task": {"instruction": "prompt", "task": "prompt", "goal": "prompt"},
+    "write_file": {
+        **_PATH_ALIASES,
+        "text": "content",
+        "data": "content",
+        "body": "content",
+        "file_content": "content",
+    },
+    "append_file": {
+        **_PATH_ALIASES,
+        "text": "content",
+        "data": "content",
+        "body": "content",
+        "file_content": "content",
+    },
+    "edit_file": {
+        **_PATH_ALIASES,
+        "old": "old_string",
+        "new": "new_string",
+        "old_text": "old_string",
+        "new_text": "new_string",
+        "old_str": "old_string",
+        "new_str": "new_string",
+        "search": "old_string",
+        "replace": "new_string",
+        "all": "replace_all",
+    },
+    "list_files": {
+        **_PATH_ALIASES,
+        "glob": "pattern",
+        "file_pattern": "pattern",
+        "max": "max_results",
+        "limit": "max_results",
+    },
+    "grep": {
+        **_PATH_ALIASES,
+        "keyword": "pattern",
+        "query": "pattern",
+        "search": "pattern",
+        "regex": "pattern",
+        "q": "pattern",
+        "include_file": "include",
+        "glob": "include",
+        "ignorecase": "ignore_case",
+        "max": "max_results",
+        "limit": "max_results",
+    },
+    "read_pdf": {
+        **_PATH_ALIASES,
+        "pdf": "path",
+        "pdf_path": "path",
+        "page": "pages",
+        "page_range": "pages",
+        "pages_range": "pages",
+        "max_pages": "max_images",
+    },
+    "find_files": {
+        **_PATH_ALIASES,
+        "file_pattern": "pattern",
+        "keyword": "pattern",
+        "query": "pattern",
+        "name": "pattern",
+        "glob": "pattern",
+        "depth": "max_depth",
+        "max_level": "max_depth",
+        "time_budget": "timeout",
+        "max": "max_results",
+        "limit": "max_results",
+    },
+    "read_office": {
+        **_PATH_ALIASES,
+        "office_path": "path",
+        "slides": "max_slides",
+        "rows": "max_rows",
+        "max_pages": "max_slides",
+    },
+    "todo_write": {
+        "items": "todos",
+        "list": "todos",
+        "task_list": "todos",
+        "tasks": "todos",
+        "todo": "todos",
+    },
+    "read_archive": {
+        **_PATH_ALIASES,
+        "zip": "path",
+        "archive": "path",
+        "member_name": "member",
+        "entry": "member",
+        "inner_file": "member",
+        "file_name": "member",
+        "max_size": "max_bytes",
+    },
+    "load_skill": {"skill": "name", "skill_id": "name", "skill_name": "name"},
+    "list_skills": {},
+    "remember": {
+        "text": "note",
+        "content": "note",
+        "memory": "note",
+        "note_text": "note",
+        "message": "note",
+    },
+    "run_shell": {
+        "cmd": "command",
+        "command_line": "command",
+        "shell": "command",
+        "script": "command",
+        "shell_command": "command",
+    },
+    "history_search": {
+        "q": "query",
+        "keyword": "query",
+        "search": "query",
+        "term": "query",
+        "max_results": "limit",
+    },
+    "fill_template": {
+        "template_path": "template",
+        "file": "template",
+        "tpl": "template",
+        "input": "template",
+        "output_path": "output",
+        "out": "output",
+        "fields": "data",
+        "values": "data",
+        "vars": "data",
+        "params": "data",
+        "overwrite_output": "overwrite",
+    },
+    "read_image": {
+        "files": "path",
+        "images": "path",
+        "image": "path",
+        "image_path": "path",
+        "img": "path",
+        "max": "max_images",
+    },
+    "merge_files": {
+        "files": "inputs",
+        "paths": "inputs",
+        "sources": "inputs",
+        "input_files": "inputs",
+        "src": "inputs",
+        "out": "output",
+        "output_path": "output",
+        "output_file": "output",
+        "headers": "with_headers",
+        "overwrite_output": "overwrite",
+    },
+    "pdf_tables": {
+        "pdf": "path",
+        "pdf_path": "path",
+        "page": "pages",
+        "page_range": "pages",
+        "output_path": "output",
+        "output_file": "output",
+        "max": "max_tables",
+    },
+    "pdf_merge": {
+        "files": "inputs",
+        "paths": "inputs",
+        "sources": "inputs",
+        "pdfs": "inputs",
+        "output_path": "output",
+        "out": "output",
+        "output_file": "output",
+        "overwrite_output": "overwrite",
+    },
+    "ocr": {
+        "image": "path",
+        "image_path": "path",
+        "files": "path",
+        "file": "path",
+        "page": "pages",
+        "page_range": "pages",
+        "output_path": "output",
+        "output_file": "output",
+        "max": "max_files",
+    },
+    "task": {
+        "instruction": "prompt",
+        "task": "prompt",
+        "goal": "prompt",
+        "text": "prompt",
+        "task_description": "prompt",
+        "label": "description",
+        "title": "description",
+    },
+    "task_parallel": {
+        "items": "tasks",
+        "list": "tasks",
+        "jobs": "tasks",
+        "subtasks": "tasks",
+        "tasks_list": "tasks",
+    },
 }
 
 _NUMERIC_TYPES = {"integer", "number"}
+_TRUE_WORDS = {"true", "yes", "1", "是", "y", "on", "真", "对"}
+_FALSE_WORDS = {"false", "no", "0", "否", "n", "off", "假", "错"}
+
+# 每个工具一段**简短、可解析**的正确 JSON 示例（会写进 description，并供 tool_example() 用）
+_SCHEMA_EXAMPLES: dict[str, str] = {
+    "read_file": '{"path":"output/a.md"}',
+    "write_file": '{"path":"output/a.md","content":"..."}',
+    "append_file": '{"path":"output/a.md","content":"..."}',
+    "edit_file": '{"path":"output/a.md","old_string":"旧","new_string":"新"}',
+    "list_files": '{"path":"output","pattern":"*.md"}',
+    "grep": '{"pattern":"TODO"}',
+    "read_pdf": '{"path":"output/a.pdf"}',
+    "find_files": '{"pattern":"*.md"}',
+    "read_office": '{"path":"output/a.docx"}',
+    "todo_write": '{"todos":[{"task":"写报告"}]}',
+    "read_archive": '{"path":"output/a.zip"}',
+    "load_skill": '{"name":"report-writing"}',
+    "list_skills": "{}",
+    "remember": '{"note":"输出放 output/"}',
+    "run_shell": '{"command":"Get-ChildItem"}',
+    "history_search": '{"query":"关键词"}',
+    "fill_template": '{"template":"output/t.docx","output":"output/o.docx","data":{}}',
+    "read_image": '{"path":"output/a.png"}',
+    "merge_files": '{"inputs":["output/a.md","output/b.md"],"output":"output/合并.md"}',
+    "pdf_tables": '{"path":"output/a.pdf"}',
+    "pdf_merge": '{"inputs":["output/a.pdf","output/b.pdf"],"output":"output/合并.pdf"}',
+    "ocr": '{"path":"output/a.pdf"}',
+    "task": '{"prompt":"统计文件并写报告"}',
+    "task_parallel": '{"tasks":[{"prompt":"整理风险清单"}]}',
+}
+
+
+def tool_example(name: str) -> str:
+    """返回某个工具的正确 JSON 参数示例（供文档/提示/错误消息用）。"""
+    return _SCHEMA_EXAMPLES.get(name, "")
+
+
+def _schema_example(name: str) -> str:
+    return tool_example(name) or "{}"
+
+
+def _inject_schema_examples() -> None:
+    """把示例写进每个工具的 description（模型看工具列表时就能看到正确格式）。"""
+    for item in TOOL_SCHEMAS + [TASK_TOOL, PARALLEL_TASK_TOOL]:
+        function = item.get("function") or {}
+        name = function.get("name") or ""
+        example = _SCHEMA_EXAMPLES.get(name)
+        if not example:
+            continue
+        description = (function.get("description") or "").rstrip()
+        if "示例" in description:
+            continue
+        if description and not description.endswith(("。", "！", "？", ".", "：")):
+            description += "。"
+        function["description"] = description + " 示例: " + example
+
+
+_inject_schema_examples()
 
 
 def _schema_index() -> dict[str, dict[str, Any]]:
@@ -2451,11 +2832,76 @@ def _schema_index() -> dict[str, dict[str, Any]]:
         if function.get("name"):
             index[function["name"]] = function.get("parameters") or {}
     index[TASK_TOOL["function"]["name"]] = TASK_TOOL["function"].get("parameters") or {}
+    index[PARALLEL_TASK_TOOL["function"]["name"]] = (
+        PARALLEL_TASK_TOOL["function"].get("parameters") or {}
+    )
     return index
 
 
+def _to_number(text: str, expected: str) -> int | float | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        if expected == "integer":
+            return int(stripped)
+        return float(stripped) if any(mark in stripped for mark in ".eE") else int(stripped)
+    except ValueError:
+        pass
+    try:
+        number = float(stripped)
+    except ValueError:
+        return None
+    if expected == "integer":
+        return int(number) if number.is_integer() else None
+    return number
+
+
+def _to_array(value: Any, spec: dict[str, Any]) -> list[Any] | None:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text[0] in "[{":
+        parsed = _loads_lenient(text)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+    parts = [item.strip() for item in re.split(r"[,;，；\n]", text) if item.strip()]
+    return parts or None
+
+
+def _to_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text[0] in "{[":
+        parsed = _loads_lenient(text)
+        return parsed if isinstance(parsed, dict) else None
+    pairs: dict[str, Any] = {}
+    for part in re.split(r"[,;，；\n]", text):
+        part = part.strip()
+        if not part:
+            continue
+        match = re.match(r"^[\"']?([^\"'=:：]+?)[\"']?\s*[=:：]\s*(.*)$", part)
+        if not match:
+            return None
+        pairs[match.group(1).strip()] = match.group(2).strip()
+    return pairs or None
+
+
 def normalize_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """按 schema 做轻量纠正：字段别名、字符串数字转数字、路径去首尾空白。"""
+    """按 schema 做轻量纠正：字段别名、类型纠正（数字/布尔/数组/对象）、路径去空白。"""
     if not isinstance(arguments, dict):
         return {}
     schema = _schema_index().get(name) or {}
@@ -2463,39 +2909,140 @@ def normalize_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(arguments)
 
     for alias, canonical in (_ARG_ALIASES.get(name) or {}).items():
-        if alias in normalized and canonical not in normalized:
-            normalized[canonical] = normalized.pop(alias)
+        if alias not in normalized:
+            continue
+        value = normalized.pop(alias)
+        if canonical not in normalized:
+            normalized[canonical] = value
 
     for key, value in list(normalized.items()):
         spec = properties.get(key) or {}
         expected = spec.get("type")
+        if isinstance(expected, list):
+            expected = next((item for item in expected if item != "null"), None)
         if expected in _NUMERIC_TYPES and isinstance(value, str):
-            text = value.strip()
-            try:
-                normalized[key] = float(text) if expected == "number" else int(text)
-            except ValueError:
-                pass
-        elif isinstance(value, str) and key in ("path", "member", "pattern"):
+            converted = _to_number(value, expected)
+            if converted is not None:
+                normalized[key] = converted
+        elif expected == "boolean" and isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in _TRUE_WORDS:
+                normalized[key] = True
+            elif lowered in _FALSE_WORDS:
+                normalized[key] = False
+        elif expected == "array":
+            converted = _to_array(value, spec)
+            if converted is not None:
+                normalized[key] = converted
+        elif expected == "object":
+            converted = _to_object(value)
+            if converted is not None:
+                normalized[key] = converted
+        elif isinstance(value, str) and key in ("path", "member", "pattern", "name"):
             stripped = value.strip()
             if stripped:
                 normalized[key] = stripped
     return normalized
 
 
+def _zh_schema_message(error: Any) -> str:
+    """jsonschema 英文报错 → 简短中文（保留英文类型名，方便模型照着改）。"""
+    message = str(getattr(error, "message", error))
+    match = re.search(r"is not of type '([^']+)'", message)
+    if match:
+        expected = match.group(1)
+        zh = {
+            "integer": "整数",
+            "number": "数字",
+            "string": "字符串",
+            "boolean": "布尔值",
+            "array": "数组",
+            "object": "对象",
+            "null": "空值",
+        }.get(expected, expected)
+        instance = getattr(error, "instance", None)
+        received = type(instance).__name__
+        if isinstance(instance, str):
+            received = f"字符串 {instance[:20]!r}"
+        return f"应为 {expected}（{zh}），收到 {received}"
+    match = re.search(r"is not one of \[(.*?)\]", message, re.S)
+    if match:
+        return f"取值必须是 {match.group(1)}"
+    if "is a required property" in message:
+        return "缺少必填字段"
+    if "is not valid under any of the given schemas" in message:
+        return "类型不符合允许的形式"
+    return message[:120]
+
+
+def _suggest_tool(name: str, arguments: dict[str, Any]) -> str:
+    """参数看起来更像另一个工具时给出建议（不自动执行）。"""
+    index = _schema_index()
+    own_properties = set(((index.get(name) or {}).get("properties") or {}).keys())
+    own_hits = len(set(arguments) & own_properties)
+    best = ""
+    best_score = 0
+    for other, schema in index.items():
+        if other == name:
+            continue
+        properties = set((schema.get("properties") or {}).keys())
+        required = set(schema.get("required") or [])
+        if not required:
+            continue
+        hits = len(set(arguments) & properties)
+        if hits == 0:
+            continue
+        score = hits + (2 if required <= set(arguments) else 0)
+        if score > best_score and score > own_hits:
+            best = other
+            best_score = score
+    return best
+
+
+def _suggest_tool_name(name: str) -> str:
+    """未知工具名 → 提示最接近的可用工具。"""
+    import difflib
+
+    candidates = sorted(set(_HANDLERS) | {"task", "task_parallel"})
+    matches = difflib.get_close_matches(name, candidates, n=1, cutoff=0.6)
+    return matches[0] if matches else ""
+
+
 def validate_arguments(name: str, arguments: dict[str, Any]) -> str:
-    """按工具 JSON Schema 校验参数；返回错误说明（空字符串=通过）。"""
+    """按工具 JSON Schema 校验参数；返回错误说明（空字符串=通过）。
+
+    错误文案统一带「允许字段 + 正确 JSON 示例」，对模型可操作。
+    """
     schema = _schema_index().get(name)
     if not schema:
         return ""
     properties = schema.get("properties") or {}
     required = schema.get("required") or []
+    allowed = "、".join(properties.keys())
+    example = _schema_example(name)
     missing = [field for field in required if field not in arguments]
+    unknown = [field for field in arguments if field not in properties]
     if missing:
-        used = "、".join(properties.keys())
-        return (
-            f"缺少必填参数 {missing}。这个工具的参数只能是：{used}。"
-            f"你传的是：{list(arguments.keys())}"
+        suggestion = _suggest_tool(name, arguments)
+        text = (
+            f"工具 {name} 缺少必填参数：{'、'.join(missing)}。"
+            f"可用参数：{allowed}。"
+            f"示例：{example}。"
+            f"你传的是：{list(arguments.keys()) or '空参数'}。"
         )
+        if suggestion:
+            text += f" 你传的参数看起来是给 {suggestion} 用的，请改用 {suggestion}。"
+        return text
+    if unknown:
+        suggestion = _suggest_tool(name, arguments)
+        text = (
+            f"工具 {name} 参数不合法：不认识参数 {'、'.join(unknown)}。"
+            f"只接受：{allowed}。"
+            f"示例：{example}。"
+        )
+        if suggestion:
+            text += f" 如果你要调用 {suggestion}，请改用那个工具。"
+        return text
     try:
         from jsonschema import Draft7Validator
 
@@ -2507,18 +3054,28 @@ def validate_arguments(name: str, arguments: dict[str, Any]) -> str:
         return ""
     first = errors[0]
     location = ".".join(str(part) for part in first.path) or "参数"
-    return f"{location}：{first.message}（必填字段：{required or '无'}）"
+    reason = _zh_schema_message(first)
+    return (
+        f"工具 {name} 参数不合法：{location} {reason}。"
+        f"允许字段：{allowed}。"
+        f"示例：{example}。"
+    )
 
 
 def execute_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
     """返回 (是否成功, 结果文本)。异常统一转成给模型看的错误文本。"""
     handler = _HANDLERS.get(name)
     if handler is None:
-        return False, f"错误：不存在名为 {name!r} 的工具。可用工具：{', '.join(sorted(_HANDLERS))}"
+        suggestion = _suggest_tool_name(name)
+        hint = f" 你是不是想调用 {suggestion}？" if suggestion else ""
+        return False, (
+            f"错误：不存在名为 {name!r} 的工具。{hint}"
+            f"可用工具：{', '.join(sorted(_HANDLERS))}"
+        )
     arguments = normalize_arguments(name, arguments)
     schema_error = validate_arguments(name, arguments)
     if schema_error:
-        return False, f"错误：工具 {name} 的参数不合法 —— {schema_error}。请按上面的字段名重新调用。"
+        return False, f"错误：{schema_error}请按上面的字段名重新调用。"
     try:
         return True, handler(ctx, **arguments)
     except ToolError as e:

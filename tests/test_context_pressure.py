@@ -42,7 +42,7 @@ class PressureLLM:
         self.last_usage = {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
         self.last_messages: list = []
 
-    def stream(self, messages, tools):
+    def stream(self, messages, tools, max_tokens=None):
         self.calls += 1
         self.last_messages = messages
         yield {"type": "final", "content": "压缩后照常回答", "tool_calls": [],

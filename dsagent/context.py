@@ -13,6 +13,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +26,10 @@ MAX_RECENT_FILES = 8
 MAX_MEMORY_CHARS = 3000
 MEMORY_ARCHIVE = "AGENTS.archive.md"
 MAX_SCAN_FILES = 3000
+
+# 工作区快照缓存：默认 5s TTL，可用 DSAGENT_SNAPSHOT_TTL 调整（0=每次重算）
+SNAPSHOT_TTL_ENV = "DSAGENT_SNAPSHOT_TTL"
+DEFAULT_SNAPSHOT_TTL = 5.0
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
@@ -177,7 +183,8 @@ def _walk_files(workspace: Path, limit: int = MAX_SCAN_FILES):
                 return
 
 
-def workspace_snapshot(cfg: Config) -> str:
+def _compute_workspace_snapshot(cfg: Config) -> str:
+    """真正遍历工作区生成快照（贵操作；对外请走 workspace_snapshot 的 TTL 缓存）。"""
     ws = cfg.workspace
     lines: list[str] = []
 
@@ -256,6 +263,99 @@ def workspace_snapshot(cfg: Config) -> str:
         lines.append(f"文件总数：约 {len(recent)} 个（已扫描上限 {MAX_SCAN_FILES}）")
 
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------ 快照缓存（v67 提速）
+# 每轮会话都会 refresh 环境快照；全量遍历工作区（os.walk 到 3000 文件）在大项目上
+# 要几十到几百 ms。默认缓存 5s：同一轮/相邻几轮直接复用，写操作后由调用方
+# （后续 task-4 在 loop.py 接线）调用 invalidate_workspace_snapshot() 立即失效。
+_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: dict[tuple, tuple[float, str]] = {}
+_SNAPSHOT_STATS = {"hits": 0, "misses": 0}
+# 取时间的函数单独抽出来，测试里可 monkeypatch 成可控时钟
+_snapshot_clock = time.monotonic
+
+
+def snapshot_cache_ttl() -> float:
+    """当前快照缓存 TTL（秒）；DSAGENT_SNAPSHOT_TTL 可调，写坏回退默认 5s。"""
+    raw = (os.getenv(SNAPSHOT_TTL_ENV) or "").strip()
+    try:
+        ttl = float(raw) if raw else DEFAULT_SNAPSHOT_TTL
+    except ValueError:
+        ttl = DEFAULT_SNAPSHOT_TTL
+    return max(0.0, min(ttl, 3600.0))
+
+
+def _snapshot_key(cfg: Config) -> tuple:
+    """缓存 key：工作区路径（大小写归一）+ 影响快照内容的关键配置。"""
+    return (
+        os.path.normcase(str(cfg.workspace)),
+        MAX_SNAPSHOT_ENTRIES,
+        MAX_RECENT_FILES,
+        MAX_SCAN_FILES,
+    )
+
+
+def workspace_snapshot(cfg: Config) -> str:
+    """工作区快照（5s TTL 缓存版本）。
+
+    - TTL 内（默认 5s）直接返回缓存字符串，不再遍历目录；
+    - TTL 过期后重新计算并覆盖缓存；
+    - 线程安全：Lock 单飞，同一时刻同 key 只计算一次；
+    - DSAGENT_SNAPSHOT_TTL=0 等价于关闭缓存（每次重算）。
+    """
+    key = _snapshot_key(cfg)
+    ttl = snapshot_cache_ttl()
+    with _SNAPSHOT_LOCK:
+        entry = _SNAPSHOT_CACHE.get(key)
+        if entry is not None and ttl > 0.0:
+            cached_at, text = entry
+            if _snapshot_clock() - cached_at < ttl:
+                _SNAPSHOT_STATS["hits"] += 1
+                return text
+        text = _compute_workspace_snapshot(cfg)
+        _SNAPSHOT_STATS["misses"] += 1
+        if ttl > 0.0:
+            _SNAPSHOT_CACHE[key] = (_snapshot_clock(), text)
+        else:
+            _SNAPSHOT_CACHE.pop(key, None)
+        return text
+
+
+def invalidate_workspace_snapshot(workspace: str | Path | None = None) -> int:
+    """显式失效快照缓存；传 workspace 时只清该工作区。返回清掉的 key 数。
+
+    写文件/执行命令/记忆变更后调用（由后续任务接线到 loop.py 的写工具路径）。
+    """
+    with _SNAPSHOT_LOCK:
+        if workspace is None:
+            count = len(_SNAPSHOT_CACHE)
+            _SNAPSHOT_CACHE.clear()
+            return count
+        target = os.path.normcase(str(workspace))
+        stale = [key for key in _SNAPSHOT_CACHE if key[0] == target]
+        for key in stale:
+            del _SNAPSHOT_CACHE[key]
+        return len(stale)
+
+
+def snapshot_cache_stats() -> dict:
+    """缓存命中统计（测试/性能证据用）。"""
+    with _SNAPSHOT_LOCK:
+        return {
+            "hits": _SNAPSHOT_STATS["hits"],
+            "misses": _SNAPSHOT_STATS["misses"],
+            "size": len(_SNAPSHOT_CACHE),
+            "ttl": snapshot_cache_ttl(),
+        }
+
+
+def reset_snapshot_cache() -> None:
+    """清空快照缓存与命中统计（测试/配置热切换用）。"""
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE.clear()
+        _SNAPSHOT_STATS["hits"] = 0
+        _SNAPSHOT_STATS["misses"] = 0
 
 
 def env_hint(cfg: Config) -> str:

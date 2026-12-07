@@ -42,3 +42,5 @@ gen_graphdb_doc.py
 测试/
 
 .dsagent_images/
+# 桌面版 exe 构建产物（走更新包分发，不进 git）
+DSAGENT-Desktop.exe

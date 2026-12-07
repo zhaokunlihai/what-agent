@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -154,6 +155,21 @@ def _env_float(name: str, default: float, lo: float | None = None, hi: float | N
     return value
 
 
+def default_thinking_for_model(model: str) -> bool | None:
+    """未显式配置 DSAGENT_ENABLE_THINKING 时，按模型名给默认思考开关。
+
+    - Qwen3 系列 → False（v67 提速：内网 Qwen3 开 thinking 会明显拖慢首 token 且多耗 token）；
+    - 其他模型 → None（不干预，交给服务端默认，保持原有行为）。
+    显式配置（环境变量 / CLI 参数）永远优先，不会被这个默认值覆盖。
+    """
+    name = (model or "").strip().lower()
+    if not name:
+        return None
+    if re.search(r"qwen[\s._\-]?3(?!\d)", name):
+        return False
+    return None
+
+
 def load_config(
     *,
     api_key: str | None = None,
@@ -189,13 +205,21 @@ def load_config(
             "  或者：设置环境变量 DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL"
         )
 
+    resolved_model = model or os.getenv("DEEPSEEK_MODEL") or DEFAULT_MODEL
+
     thinking_raw = (os.getenv("DSAGENT_ENABLE_THINKING") or "").strip().lower()
     env_thinking: bool | None = None
     if thinking_raw in ("0", "false", "off", "no", "disabled"):
         env_thinking = False
     elif thinking_raw in ("1", "true", "on", "yes", "enabled"):
         env_thinking = True
-    enable_thinking = thinking if thinking is not None else env_thinking
+    # 优先级：显式参数 > 环境变量 > 按模型默认（Qwen3 默认关，其他不干预）
+    explicit_thinking = thinking if thinking is not None else env_thinking
+    enable_thinking = (
+        explicit_thinking
+        if explicit_thinking is not None
+        else default_thinking_for_model(resolved_model)
+    )
 
     parsed_extra: dict[str, Any] = {}
     raw_extra = (os.getenv("DSAGENT_EXTRA_BODY") or "").strip()
@@ -229,7 +253,7 @@ def load_config(
     cfg = Config(
         api_key=key,
         base_url=(base_url or os.getenv("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/"),
-        model=model or os.getenv("DEEPSEEK_MODEL") or DEFAULT_MODEL,
+        model=resolved_model,
         offline=bool(offline)
         or os.getenv("DSAGENT_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"),
         max_tokens=max_tokens or _env_int("DSAGENT_MAX_TOKENS", 8192, 256),

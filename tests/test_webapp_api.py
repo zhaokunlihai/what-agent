@@ -18,6 +18,9 @@ sys.path.insert(0, str(ROOT))
 os.environ["DEEPSEEK_API_KEY"] = "test-key"
 os.environ["DEEPSEEK_BASE_URL"] = "http://127.0.0.1:9/v1"
 os.environ["DSAGENT_NO_AUDIT"] = "1"
+# v67：预设/运行参数会持久化写 .env，测试必须隔离到临时文件，绝不改真实 .env
+_ENV_DIR = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_webapi_env_"))
+os.environ["DSAGENT_ENV_PATH"] = str(_ENV_DIR / ".env")
 
 from dsagent import sessions as sess  # noqa: E402
 from dsagent import webapp  # noqa: E402
@@ -39,6 +42,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_webapi_"))
     sess.set_sessions_dir(tmp / ".sessions")
+    # v67：预设 apply 会写 output/model-presets.json（记住 active）；测试结束后还原，别污染真实工作区
+    _preset_file = pathlib.Path(webapp.get_state().cfg.workspace) / "output" / "model-presets.json"
+    _preset_backup = _preset_file.read_text(encoding="utf-8") if _preset_file.is_file() else None
 
     from starlette.testclient import TestClient
 
@@ -331,6 +337,17 @@ def main() -> int:
                  "/api/memory", "/api/memory/clean", "/api/skills", "/api/audit",
                  "/api/batch", "/api/session/select"):
         check(f"路由存在 {path}", path in paths, str(sorted(paths))[:120])
+
+    # v67 测试隔离收尾：还原预设文件、清临时目录，绝不留下测试痕迹
+    try:
+        if _preset_backup is None:
+            _preset_file.unlink(missing_ok=True)
+        else:
+            _preset_file.write_text(_preset_backup, encoding="utf-8")
+    except OSError:
+        pass
+    import shutil as _shutil
+    _shutil.rmtree(_ENV_DIR, ignore_errors=True)
 
     print(f"\n结果: PASS={PASS}  FAIL={FAIL}")
     return 0 if FAIL == 0 else 1

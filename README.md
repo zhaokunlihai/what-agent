@@ -1,4 +1,4 @@
-﻿# what（dsagent）· 本地离线 AI 助手
+# what（dsagent）· 本地离线 AI 助手
 
 一个可离线运行、带本地网页控制台的 AI 助手：读写本机文件、读 PDF/Office、跑命令、批量处理、会话/记忆/审计。
 
@@ -14,7 +14,7 @@
 > **每轮自动感知工作区、记得住项目约定、找不到文件会自己找、连续失败会换招、长会话自动压缩上下文**。
 > 同时支持 PDF（含扫描件/图片页）、MCP 外部工具、子 agent、多模态图片、会话恢复。
 > 只依赖 `openai` + `rich` + `mcp` + `pillow` + `pymupdf` 五个包，全部从离线 wheelhouse 安装，可直接跑在内网 Python 3.12 环境。
-> 核心约 **3200 行**（含测试和示例约 4200 行），**157 条测试断言全过**。
+> 核心约 **3200 行**（含测试和示例约 4200 行），**1695 条测试断言全过**（v67：53 个测试文件 / 0 失败，`python tests/run_all.py` 一键跑；v66 基线 863 条）。
 
 ---
 
@@ -42,6 +42,8 @@ python start.py         # 最保守：只在项目目录内，写操作需要确
 
 ```cmd
 run-web.cmd      :: 然后浏览器打开 http://127.0.0.1:8765
+DSAGENT-Desktop.exe  :: v67：双击开桌面窗口（功能=网页全部；无需命令行）
+desktop.cmd      :: 同上（cmd 版入口，等价 exe）
 ```
 
 或者用**单文件入口**（不依赖批处理，最稳）：
@@ -818,7 +820,55 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 
 > 本版修了两个 web 老 bug：① Python 字符串里 `\n` 转义把整段 JS 弄挂（"点发送没反应"）；② 启动时页面还在用旧 HTML（赋值语句在 `main()` 之后执行不到）。
 
-## 九、常见问题'''
+## 八点十一、v67 更新（2026-12-07）
+
+一个包包含全部改动；测试先行、可开关回退。核心 5 块：
+
+### 1. 参数防错（小模型救火）
+
+- 执行前 schema 校验：缺必填 / 多传未知字段 / 类型错 → **不执行**，返回「允许字段 + 正确 JSON 示例」；
+- 全工具别名表（`file_path/filename/file`→`path`、`cmd`→`command`、`files/paths`→`inputs`、`skill`→`name`…，内置工具全覆盖）；
+- 类型纠正（`"3"`→3、`"true"/"是"`→布尔、`"a,b"`→数组、`"{}"`→对象）；
+- 容错 JSON（单引号、尾逗号、全角引号、未加引号 key、代码围栏、`</parameter>` 标签、裸换行）；
+- 截断检测：`finish_reason=length` + 参数不完整 → 不执行，提示「分块写：`write_file` 首块 + `append_file` 追加，每块 ≤2000 字」；
+- 工具描述瘦身 + 每工具内嵌正确 JSON 示例（schema XML 10,152→9,551 字符，描述文字 -43%）；
+- Qwen3 把 `<tool_call>{...}</tool_call>` 写正文时自动解析兜底，并提示 vLLM 加 `--tool-call-parser hermes`；
+- **220 条真实参数错误回放 fixtures**（real=61 / derived=159），`tests/test_param_repair.py` 317 断言逐条验证「能修复/给对提示」。
+
+### 2. WebSocket 事件通道 + 自动回退
+
+- 新增 `WS /ws/tab?tab=..&since=N`（seq 续传、12s 心跳、done→close 帧，保留 `DSAGENT_WEB_TOKEN` 口令校验）；
+- 前端 TransportManager：**WS → 长轮询 → 短轮询** 自动降级，单通道互斥、断线按 seq 续传不丢不重，顶部显示当前通道；
+- 开关 `DSAGENT_TRANSPORT=auto|ws|longpoll|poll`（默认 auto）；`longpoll`/`poll` 一键回到 v66 行为，`/api/tab/events` 一行未改；
+- 实测：WS live 推送 117.9ms vs 长轮询 wait 唤醒 415.0ms；断线重连 since=lastId+1 零重复。
+
+### 3. 预设按钮修复
+
+- 修「点不动」：下拉框选中即应用并保持选中；参数写入 `output/model-presets.json`（active）+ `.env`；刷新/重启保持；顶栏显示当前预设、思考按钮同步；新增「存为预设」；
+- 用本机 Edge 真浏览器 E2E 验证（选中→刷新→仍保持→服务端参数真变）。
+
+### 4. pywebview 桌面壳（双击即用）
+
+- **`DSAGENT-Desktop.exe`** 双击打开独立窗口（WebView2），加载同一个 Web 控制台，**功能与浏览器完全一致**；
+- exe 是启动器：自动找项目里的 Python（`.venv`/`python312`/`py -3.12`）再起桌面壳，找不到会弹窗+写日志；`--smoke` 无界面自检；
+- 自动探测/拉起后端（只关自己启动的）、WebView2 缺失自动降级浏览器；
+- `desktop.cmd` 是等价的 cmd 入口；`docs/desktop-shell.md` 含 PyInstaller 重打包指引与坑。
+
+### 5. 提速项（除「8B/27B 模型分流」外全做）
+
+| 项 | 实测 |
+|---|---|
+| system prompt 稳定化（静态前缀固定、动态内容后置） | 静态前缀 2647 字符 hash 稳定，真实两轮公共前缀 73% |
+| workspace_snapshot 5s 缓存 + 写后失效 | 冷计算 817.7ms → 命中 0.004ms |
+| 旧工具输出软裁剪（>24 留最近 6） | 120,300 → 24,540 字符（-79.6%） |
+| 工具 schema 按需暴露（首轮 8 核心） | 首轮 schema 9,551 → 3,550 字符（-62.8%） |
+| 普通问答 max_tokens 预算 | 8192 → 2048（`DSAGENT_NO_PLAIN_BUDGET=1` 可关） |
+| Qwen3 默认关 thinking | 未显式配置时 False，显式配置优先 |
+
+- **回答排版可配置（v67.1 按用户反馈）**：默认「先展开要点、最后一段给总结」（总结放末尾）；`.env` 设 `DSAGENT_ANSWER_STYLE=conclusion_first` 可切回旧的「结论先行」样式，重启生效。
+- 新增 `tests/run_all.py`：一条命令跑全量并汇总断言数/失败数/耗时（`-k` 过滤、`-j` 并行、`--json` 报告）。
+
+## 九、常见问题
 
 **Q: 内网能用吗？会联网吗？**
 只有模型服务需要可达。网页控制台只监听 `127.0.0.1`、MCP 示例是本地进程、依赖来自离线 wheelhouse、页面无 CDN/遥测。

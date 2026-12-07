@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from typing import Any, Iterator
 
@@ -18,6 +20,18 @@ RETRYABLE = (
     openai.InternalServerError,
 )
 
+# 内网常见坑：Qwen3 把工具调用写在正文 <tool_call> 里，而 vLLM 服务端没开工具调用解析器，
+# 于是 tool_calls 恒为空、工具永远不执行。部署时必须加这两个启动参数：
+#   vllm serve ... --enable-auto-tool-choice --tool-call-parser hermes
+VLLM_TOOL_PARSER_HINT = (
+    "内网 vLLM 部署 Qwen3 时请加启动参数 --enable-auto-tool-choice "
+    "--tool-call-parser hermes，否则模型写在正文 <tool_call> 里的工具调用不会被服务端解析。"
+)
+
+# Qwen 正文工具调用块：<tool_call>{"name": "...", "arguments": {...}}</tool_call>
+_QWEN_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+
+
 # 常见错误的简短中文标签（用于重试提示）
 _ERROR_LABELS = (
     (openai.APIConnectionError, "连不上模型服务"),
@@ -32,6 +46,65 @@ def error_label(exc: Exception) -> str:
         if isinstance(exc, cls):
             return label
     return type(exc).__name__
+
+
+def _normalize_argument_string(arguments: Any) -> str:
+    """把 <tool_call> 里的 arguments 规范成**一定合法**的 JSON 字符串。"""
+    if arguments is None:
+        return "{}"
+    if isinstance(arguments, str):
+        text = arguments.strip()
+        if not text:
+            return "{}"
+        try:
+            return json.dumps(json.loads(text), ensure_ascii=False)
+        except json.JSONDecodeError:
+            from .tools import repair_arguments
+
+            repaired = repair_arguments(text)
+            return json.dumps(repaired if repaired is not None else {}, ensure_ascii=False)
+    try:
+        return json.dumps(arguments, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def parse_qwen_tool_calls(content: str) -> tuple[str, list[dict[str, str]]]:
+    """解析正文里的 <tool_call> 块（Qwen3 + vLLM 未开 hermes 解析器时的兜底）。
+
+    返回 (去掉工具块后的正文, 规范化后的 tool_calls)。支持多个块，参数允许 JSON 或伪 JSON。
+    """
+    if not content or "<tool_call>" not in content:
+        return content or "", []
+    calls: list[dict[str, str]] = []
+    for index, block in enumerate(_QWEN_TOOL_CALL_RE.findall(content)):
+        block = block.strip()
+        if not block:
+            continue
+        data: Any
+        try:
+            data = json.loads(block)
+        except json.JSONDecodeError:
+            from .tools import repair_arguments
+
+            data = repair_arguments(block)
+        if not isinstance(data, dict):
+            continue
+        name = data.get("name") or data.get("tool") or data.get("tool_name") or ""
+        arguments = data.get("arguments")
+        if arguments is None:
+            arguments = data.get("args", data.get("parameters"))
+        if not name:
+            continue
+        calls.append(
+            {
+                "id": f"call_qwen_{index + 1}",
+                "name": str(name),
+                "arguments": _normalize_argument_string(arguments),
+            }
+        )
+    cleaned = _QWEN_TOOL_CALL_RE.sub("", content).strip()
+    return cleaned, calls
 
 
 def friendly_llm_error(exc: Exception, cfg: Config) -> str:
@@ -104,6 +177,7 @@ def friendly_llm_error(exc: Exception, cfg: Config) -> str:
             "    如果提到 Invalid control character / tool_calls / arguments："
             "模型输出的工具参数不合法（可能模板或解析器不匹配），程序已尝试自动清洗历史；"
             "再试一次通常可用。\n"
+            f"    {VLLM_TOOL_PARSER_HINT}\n"
             "    其他常见原因：模型名不对、max_tokens 超出限制、服务端不支持工具调用。\n"
             f"    （{name}）"
         )
@@ -166,19 +240,27 @@ class LLM:
         return params
 
     # ------------------------------------------------------------------
-    def stream(self, messages: list[dict], tools: list[dict] | None) -> Iterator[dict]:
+    def stream(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        max_tokens: int | None = None,
+    ) -> Iterator[dict]:
         """产出事件：
 
         {"type": "thinking", "text": ...}   思维链增量（是否显示由 UI 决定）
         {"type": "text",     "text": ...}   正文增量
         {"type": "retry",    "message": ...}
         {"type": "final", "content": str, "tool_calls": [...], "finish_reason": str}
+
+        max_tokens=None 时用 cfg.max_tokens（老调用 stream(messages, tools) 完全兼容）；
+        传了则只对这一轮请求生效（普通问答首步可用更小的输出预算）。
         """
         attempt = 0
         emitted = False
         while True:
             try:
-                for event in self._stream_once(messages, tools):
+                for event in self._stream_once(messages, tools, max_tokens=max_tokens):
                     emitted = True
                     yield event
                 return
@@ -271,12 +353,17 @@ class LLM:
                 raise
 
     # ------------------------------------------------------------------
-    def _stream_once(self, messages: list[dict], tools: list[dict] | None) -> Iterator[dict]:
+    def _stream_once(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        max_tokens: int | None = None,
+    ) -> Iterator[dict]:
         kwargs: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
             "temperature": self.cfg.temperature,
-            "max_tokens": self.cfg.max_tokens,
+            "max_tokens": self.cfg.max_tokens if max_tokens is None else int(max_tokens),
             "stream": True,
         }
         if tools:
@@ -337,9 +424,20 @@ class LLM:
             }
 
         tool_calls = [calls[i] for i in sorted(calls) if calls[i]["name"]]
+        content = "".join(content_parts)
+        if not tool_calls and "<tool_call>" in content:
+            # Qwen3 把工具调用写进正文（服务端没开 --tool-call-parser hermes）→ 本地兜底解析
+            cleaned, parsed = parse_qwen_tool_calls(content)
+            if parsed:
+                tool_calls = parsed
+                content = cleaned
+                yield {
+                    "type": "retry",
+                    "message": "检测到正文里的 <tool_call>，已本地解析为工具调用。" + VLLM_TOOL_PARSER_HINT,
+                }
         yield {
             "type": "final",
-            "content": "".join(content_parts),
+            "content": content,
             "tool_calls": tool_calls,
             "finish_reason": finish_reason,
         }

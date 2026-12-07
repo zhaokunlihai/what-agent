@@ -39,7 +39,7 @@ class ScriptLLM:
         self.last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
         self.seen_messages: list = []
 
-    def stream(self, messages, tools):
+    def stream(self, messages, tools, max_tokens=None):
         self.calls += 1
         self.seen_messages = list(messages)
         step = self.script.pop(0) if self.script else {"content": "（脚本用尽）"}

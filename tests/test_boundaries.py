@@ -40,7 +40,7 @@ class ScriptLLM:
         self.content = content
         self.last_usage = {}
 
-    def stream(self, messages, tools):
+    def stream(self, messages, tools, max_tokens=None):
         yield {"type": "final", "content": self.content, "tool_calls": [], "finish_reason": "stop"}
 
     def complete(self, messages, max_tokens=4096, temperature=0.2) -> str:

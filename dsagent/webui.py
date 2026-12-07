@@ -430,6 +430,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <span class="chip" id="ctxChip">上下文</span>
         <span class="chip" id="sessionChip">会话</span>
         <span class="chip" id="bgChip" title="后台任务 / 并行子任务">🛠 任务 0</span>
+        <span class="chip" id="transportChip" title="事件传输通道：WS 优先，失败自动回退长轮询/短轮询">⚡ 传输</span>
       </div>
       <span class="spacer"></span>
       <button class="ghost hidden" id="btnStop" title="停止当前任务，并终止正在运行的命令/子进程">⏹ 停止（终止命令）</button>
@@ -544,6 +545,294 @@ const autoApprove = $('autoApprove');
 let busy = false;
 let info = {};
 let pendingImages = [];
+
+/* ================================================================
+   v67 事件传输 TransportManager：WS → 长轮询 → 短轮询 自动回退
+   - 模式来自 /api/tab/info 的 transport（后端 DSAGENT_TRANSPORT=auto|ws|longpoll|poll）
+   - 同一时刻只用一种通道：切通道前关闭旧 WS / 中止旧 fetch
+   - 统一按 seq 去重续传：事件 i <= lastId 丢弃，since=lastId+1；切通道不丢不重
+   - auto：WS 连接失败/断开连续 2 次 → 长轮询；长轮询连续失败 2 次 → 短轮询（地板）
+   - 降级记忆：localStorage 记 10 分钟，auto 模式期间刷新页面也先跳过 WS
+   - longpoll/poll 模式直接不走 WS；ws 模式仍保留降级兜底（代理掐断场景）
+   ================================================================ */
+const LS_TRANSPORT_FAIL = 'ds-transport-fail';
+const TRANSPORT_MEMORY_MS = 10 * 60 * 1000;
+const transportState = {
+  mode: 'auto', streaming: false, lastId: -1, epoch: 0,
+  ws: null, abortCtrl: null, channel: '',
+};
+
+function transportModeName() { return (info && info.transport) || transportState.mode || 'auto'; }
+function transportChannels() {
+  const mode = transportModeName();
+  if (mode === 'poll') return ['poll'];
+  if (mode === 'longpoll') return ['longpoll', 'poll'];
+  return ['ws', 'longpoll', 'poll'];   // auto / ws：WS 优先，失败按顺序回退
+}
+function transportLabel(channel) {
+  return ({ws: 'WS 推送', longpoll: '长轮询', poll: '短轮询'})[channel] || channel;
+}
+function setTransportChannel(channel, detail) {
+  if (!channel) return;
+  transportState.channel = channel;
+  const chip = $('transportChip');
+  if (!chip) return;
+  chip.textContent = '⚡ ' + transportLabel(channel);
+  chip.title = '事件传输：' + transportLabel(channel) + (detail ? '（' + detail + '）' : '') +
+    '\n后端模式 DSAGENT_TRANSPORT=' + transportModeName() +
+    '（auto=WS 优先，连续失败自动回退；longpoll/poll=锁定通道）';
+}
+function refreshTransportChip() {
+  if (transportState.streaming) return;
+  const chip = $('transportChip');
+  const mode = transportModeName();
+  if (chip) {
+    chip.title = '事件传输：后端 DSAGENT_TRANSPORT=' + mode +
+      '（auto=WS 优先，失败自动回退长轮询/短轮询；行内已显示当前通道）';
+  }
+  if (mode === 'auto' || mode === 'ws') {
+    // auto/ws 保留上一轮实际使用的通道（降级结果可见），没有则显示“WS 优先”
+    if (transportState.channel) setTransportChannel(transportState.channel);
+    else setTransportChannel('ws', 'WS 优先');
+  } else {
+    setTransportChannel(mode, '后端模式锁定');
+  }
+}
+function wsTransportUrl(since) {
+  const proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
+  // 访问口令（DSAGENT_WEB_TOKEN）时：浏览器 WS 握手自带 cookie，这里再带上 URL token 兜底
+  let token = '';
+  try { token = new URLSearchParams(location.search).get('token') || ''; } catch (e) {}
+  return proto + location.host + '/ws/tab?tab=' + encodeURIComponent(TAB_ID) +
+    '&since=' + since + (token ? '&token=' + encodeURIComponent(token) : '');
+}
+function transportSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function transportRememberWsFailure() {
+  try { localStorage.setItem(LS_TRANSPORT_FAIL, JSON.stringify({channel: 'ws', at: Date.now()})); } catch (e) {}
+}
+function transportWsRecentlyFailed() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS_TRANSPORT_FAIL) || 'null');
+    if (saved && saved.channel === 'ws' && (Date.now() - (saved.at || 0)) < TRANSPORT_MEMORY_MS) return true;
+  } catch (e) {}
+  return false;
+}
+function transportClearMemory() { try { localStorage.removeItem(LS_TRANSPORT_FAIL); } catch (e) {} }
+
+/* 中止当前通道（切会话/新一轮时调用；同一时刻只允许一个通道） */
+function abortTransport() {
+  transportState.epoch += 1;
+  const ws = transportState.ws;
+  transportState.ws = null;
+  if (ws) { try { ws.close(); } catch (e) {} }
+  const ctrl = transportState.abortCtrl;
+  transportState.abortCtrl = null;
+  if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+  transportState.streaming = false;
+}
+
+/* 统一事件入口：按 seq 去重（切通道不丢不重） */
+function transportDeliver(handlers, ev) {
+  if (!ev || typeof ev !== 'object') return;
+  const eid = parseInt(ev.i, 10);
+  if (!isNaN(eid)) {
+    if (eid <= transportState.lastId) return;   // 重复事件丢弃
+    transportState.lastId = eid;
+  }
+  try { handlers.onEvent(ev); } catch (e) {}
+}
+function transportShouldAbort(handlers, epoch) {
+  return epoch !== transportState.epoch || !!(handlers.shouldAbort && handlers.shouldAbort());
+}
+
+/* ---------- 通道 1：WebSocket（服务端 /ws/tab，12s 心跳，done 后 close 帧） ---------- */
+function transportRunWs(handlers, epoch) {
+  return new Promise(resolve => {
+    let settled = false, opened = false, silentTimer = null, lastFrameAt = Date.now(), connectTimer = null;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (silentTimer) { try { clearInterval(silentTimer); } catch (e) {} }
+      if (connectTimer) { try { clearTimeout(connectTimer); } catch (e) {} }
+      const ws = transportState.ws;
+      transportState.ws = null;
+      if (ws) {
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        try { if (ws.readyState <= 1) ws.close(); } catch (e) {}
+      }
+      resolve(outcome);
+    };
+    let ws;
+    try { ws = new WebSocket(wsTransportUrl(transportState.lastId + 1)); }
+    catch (e) { resolve('failed'); return; }
+    transportState.ws = ws;
+    connectTimer = setTimeout(() => {
+      if (!opened) finish(transportShouldAbort(handlers, epoch) ? 'stopped' : 'failed');
+    }, 4000);
+    ws.onopen = () => {
+      opened = true;
+      if (connectTimer) { try { clearTimeout(connectTimer); } catch (e) {} connectTimer = null; }
+      transportClearMemory();
+      setTransportChannel('ws', '实时推送');
+      lastFrameAt = Date.now();
+      // 看门狗：服务端 12s 心跳，45s 无任何帧视为假死（断网/代理掐断），按 seq 重连
+      silentTimer = setInterval(() => {
+        if (!settled && Date.now() - lastFrameAt > 45000) finish('failed');
+      }, 5000);
+    };
+    ws.onmessage = (event) => {
+      lastFrameAt = Date.now();
+      let frame;
+      try { frame = JSON.parse(event.data); } catch (e) { return; }
+      if (frame.type === 'ping' || frame.type === 'heartbeat') {
+        const eid = parseInt(frame.i, 10);   // 心跳水位＝已发出的最大 seq，可安全推进续传起点
+        if (!isNaN(eid) && eid > transportState.lastId) transportState.lastId = eid;
+        return;
+      }
+      if (frame.type === 'close') { finish('done'); return; }
+      transportDeliver(handlers, frame);
+      if (handlers.shouldStop && handlers.shouldStop()) finish('done');
+    };
+    ws.onerror = () => { if (!opened) finish(transportShouldAbort(handlers, epoch) ? 'stopped' : 'failed'); };
+    ws.onclose = () => {
+      if (!settled) finish(transportShouldAbort(handlers, epoch) ? 'stopped' : 'failed');
+    };
+  });
+}
+
+/* ---------- 通道 2：长轮询（/api/tab/events?wait=20，保留 v65 稳定参数） ---------- */
+async function transportRunLongpoll(handlers, epoch) {
+  let connected = false;
+  while (true) {
+    if (transportShouldAbort(handlers, epoch)) return 'stopped';
+    const ctrl = new AbortController();
+    transportState.abortCtrl = ctrl;
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 30000);  // 30s 客户端超时
+    let data;
+    try {
+      const resp = await fetch('/api/tab/events?wait=20&since=' + (transportState.lastId + 1), {signal: ctrl.signal});
+      data = await resp.json();
+    } catch (e) {
+      clearTimeout(timer);
+      transportState.abortCtrl = null;
+      return transportShouldAbort(handlers, epoch) ? 'stopped' : 'failed';
+    }
+    clearTimeout(timer);
+    transportState.abortCtrl = null;
+    if (transportShouldAbort(handlers, epoch)) return 'stopped';
+    if (!connected) { connected = true; setTransportChannel('longpoll', '代理环境稳定通道'); }
+    const events = (data && data.events) || [];
+    for (const ev of events) {
+      transportDeliver(handlers, ev);
+      if (handlers.shouldStop && handlers.shouldStop()) return 'done';
+    }
+    if (handlers.isFinished && handlers.isFinished(data)) return 'done';
+    await transportSleep(200);   // 200ms 间隔（保留原有稳定性参数）
+  }
+}
+
+/* ---------- 通道 3：短轮询（wait=0，最保守；网络抖动时退避重试不放弃） ---------- */
+async function transportRunPoll(handlers, epoch) {
+  let connected = false, failures = 0;
+  while (true) {
+    if (transportShouldAbort(handlers, epoch)) return 'stopped';
+    const ctrl = new AbortController();
+    transportState.abortCtrl = ctrl;
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 10000);
+    let data;
+    try {
+      const resp = await fetch('/api/tab/events?since=' + (transportState.lastId + 1), {signal: ctrl.signal});
+      data = await resp.json();
+      failures = 0;
+    } catch (e) {
+      clearTimeout(timer);
+      transportState.abortCtrl = null;
+      if (transportShouldAbort(handlers, epoch)) return 'stopped';
+      failures += 1;
+      await transportSleep(failures >= 2 ? 2000 : 1000);   // 网络抖动退避
+      continue;
+    }
+    clearTimeout(timer);
+    transportState.abortCtrl = null;
+    if (transportShouldAbort(handlers, epoch)) return 'stopped';
+    if (!connected) { connected = true; setTransportChannel('poll', '最保守通道'); }
+    const events = (data && data.events) || [];
+    for (const ev of events) {
+      transportDeliver(handlers, ev);
+      if (handlers.shouldStop && handlers.shouldStop()) return 'done';
+    }
+    if (handlers.isFinished && handlers.isFinished(data)) return 'done';
+    await transportSleep(200);
+  }
+}
+
+function transportRunChannel(channel, handlers, epoch) {
+  if (channel === 'ws') return transportRunWs(handlers, epoch);
+  if (channel === 'longpoll') return transportRunLongpoll(handlers, epoch);
+  return transportRunPoll(handlers, epoch);
+}
+
+/* ---------- 总控：按模式选通道，失败按 2 次阈值降级，lastId 续传 ---------- */
+async function transportStream(handlers) {
+  abortTransport();                       // 同一时刻只允许一个通道
+  transportState.streaming = true;
+  transportState.lastId = -1;             // 每轮从头补发；重复事件由 lastId 去重
+  const epoch = transportState.epoch;
+  const channels = transportChannels();
+  let index = 0;
+  if (transportModeName() === 'auto' && channels[0] === 'ws' && transportWsRecentlyFailed()) {
+    index = 1;                            // 降级记忆：最近 WS 失败过，先走长轮询
+    statusEl.textContent = '上次 WS 不稳定，本轮先走长轮询（10 分钟后重试 WS）';
+  }
+  let wsFailures = 0, longpollFailures = 0;
+  try {
+    while (index < channels.length) {
+      if (transportShouldAbort(handlers, epoch)) return;
+      const channel = channels[index];
+      let outcome = 'failed';
+      try {
+        outcome = await transportRunChannel(channel, handlers, epoch);
+      } catch (e) {
+        outcome = transportShouldAbort(handlers, epoch) ? 'stopped' : 'failed';
+      }
+      if (outcome === 'done' || transportShouldAbort(handlers, epoch)) return;
+      if (channel === 'ws') {
+        wsFailures += 1;
+        if (wsFailures >= 2) {
+          transportRememberWsFailure();
+          const next = channels.indexOf('longpoll') >= 0 ? channels.indexOf('longpoll') : channels.indexOf('poll');
+          if (next < 0) return;
+          index = next;
+          statusEl.textContent = 'WS 连续失败 ' + wsFailures + ' 次，已自动降级到' +
+            transportLabel(channels[index]) + '（任务仍在后台跑，进度不会丢）';
+          await transportSleep(300);
+        } else {
+          statusEl.textContent = 'WS 连接中断，正在重连（' + wsFailures + '/2，按 seq 续传）…';
+          await transportSleep(400);
+        }
+      } else if (channel === 'longpoll') {
+        longpollFailures += 1;
+        if (longpollFailures >= 2) {
+          const next = channels.indexOf('poll');
+          if (next < 0) return;
+          index = next;
+          statusEl.textContent = '长轮询连续失败，已降级到短轮询（网络恢复后刷新页面可回 WS）';
+          await transportSleep(500);
+        } else {
+          statusEl.textContent = '长轮询失败，正在重试（1/2）…';
+          await transportSleep(600);
+        }
+      } else {
+        return;   // poll 通道自身会一直重试，走到这里说明被中止
+      }
+    }
+  } finally {
+    if (epoch === transportState.epoch) {
+      transportState.streaming = false;
+      refreshTransportChip();
+    }
+  }
+}
 
 /* ---------------- 消息渲染 ---------------- */
 function escapeHtml(s) {
@@ -734,37 +1023,32 @@ async function runChat(payload, userLabel) {
   if (busy) return;
   if (userLabel) addMsg('user', userLabel);
   const turn = addMsg('assistant', '');
-  turn.bubble.innerHTML = '<span class="typing">思考中</span>';
+  turn.bubble.innerHTML = '<span class="typing">已发送，等待模型…</span>';
   setBusy(true);
   try { localStorage.removeItem(LS_DRAFT + (currentSession || 'default')); } catch (e) {}
   const state = {answer: '', done: false};
   subagentTasks = [];
   const myEpoch = streamEpoch;
   try {
+    // 只负责“启动任务”，不依赖长连接读取结果
     const resp = await fetch('/api/tab/chat', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
     });
     if (!resp.ok) {
       const e = await resp.json().catch(() => ({}));
       turn.bubble.textContent = '请求失败：' + (e.error || resp.status);
       setBusy(false); return;
     }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      if (myEpoch !== streamEpoch) { try { await reader.cancel(); } catch (e) {} return; }
-      buf += decoder.decode(value, {stream: true});
-      const parts = buf.split('\n\n'); buf = parts.pop();
-      for (const part of parts) {
-        const line = part.split('\n').find(l => l.startsWith('data: '));
-        if (!line) continue;
-        let ev; try { ev = JSON.parse(line.slice(6)); } catch (e) { continue; }
-        applyEvent(ev, turn, state);
-      }
-    }
+    try { if (resp.body) resp.body.cancel(); } catch (e) {}
+    // v67：统一事件通道。auto 先 WS（实时），连续失败 2 次自动回退长轮询，再失败退短轮询；
+    // 事件按 seq 去重续传，切通道不丢不重；任务结果仍只来自事件流（发消息只负责启动任务）。
+    await transportStream({
+      onEvent: ev => applyEvent(ev, turn, state),
+      shouldStop: () => state.done,
+      isFinished: data => !!data && data.active === false && !!state.answer,
+      shouldAbort: () => myEpoch !== streamEpoch,
+    });
     if (myEpoch !== streamEpoch) return;
     if (!state.answer) turn.bubble.innerHTML = '<span class="muted">（已停止或没有文字回复）</span>';
     decorateCode(turn.bubble);
@@ -847,14 +1131,30 @@ input.addEventListener('keydown', e => {
 });
 
 /* ---------------- 信息 ---------------- */
+let presetActive = '';
+let thinkingSynced = false;
+function syncThinkingFromInfo(enableThinking) {
+  // 预设/参数里 enable_thinking: null=自动 true=开 false=关，同步到顶部思考按钮
+  const mode = (enableThinking === null || enableThinking === undefined)
+    ? 'auto' : (enableThinking ? 'on' : 'off');
+  try { localStorage.setItem('ds-thinking', mode); } catch (e) {}
+  if (typeof updateThinkingBtn === 'function') updateThinkingBtn();
+}
 async function loadInfo() {
   try {
     const r = await fetch('/api/tab/info'); info = await r.json();
-    $('modelChip').textContent = '模型：' + info.model;
+    $('modelChip').textContent = '模型：' + info.model + (info.preset ? ' · 预设:' + info.preset : '');
     $('sessionChip').textContent = '会话：' + info.session_id;
     if (info.context_window) $('ctxChip').textContent = '上下文：' + (info.context_pct || 0).toFixed(0) + '%';
     else $('ctxChip').textContent = '上下文：' + (info.context_tokens || 0).toLocaleString() + ' tokens';
     autoApprove.checked = !!info.auto_approve;
+    if (!thinkingSynced && info.thinking !== undefined) {
+      thinkingSynced = true;
+      syncThinkingFromInfo(info.thinking);
+    }
+    // v67 事件传输：后端模式（auto|ws|longpoll|poll）→ 前端锁定/优先通道
+    transportState.mode = info.transport || 'auto';
+    if (!transportState.streaming) refreshTransportChip();
     if (info.session_id && info.session_id !== currentSession) {
       currentSession = info.session_id;
       const draft = localStorage.getItem(LS_DRAFT + currentSession);
@@ -919,6 +1219,7 @@ async function loadSessions() {
       item.onclick = async () => {
         statusEl.textContent = busy ? '当前任务继续在后台跑，正在切换会话…' : '正在切换会话…';
         streamEpoch += 1;
+        abortTransport();   // 切会话：立刻中止旧事件通道（旧轮的补发/轮询不再占用）
         setBusy(false);
         const res = await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id})});
         const d = await res.json();
@@ -1411,18 +1712,16 @@ async function resumeActive() {
   const turn = addMsg('assistant', '');
   turn.bubble.innerHTML = '<span class="typing">该标签页还有任务在后台执行，正在恢复进度…（点右上角停止可中断）</span>';
   const state = {answer: '', done: false};
-  let since = 0;
-  while (true) {
-    try {
-      const d = await (await fetch('/api/tab/events?since=' + since)).json();
-      for (const ev of (d.events || [])) {
-        since = (ev.i ?? since) + 1;
-        applyEvent(ev, turn, state);
-      }
-      if (!d.active) break;
-    } catch (e) { /* 网络抖动，继续 */ }
-    await new Promise(r => setTimeout(r, 700));
-  }
+  const myEpoch = streamEpoch;
+  try {
+    // v67：同样走统一事件通道（从 since=0 补发历史 + lastId 去重，切换通道不重不漏）
+    await transportStream({
+      onEvent: ev => applyEvent(ev, turn, state),
+      shouldStop: () => state.done,
+      isFinished: data => !!data && data.active === false,
+      shouldAbort: () => myEpoch !== streamEpoch,
+    });
+  } catch (e) { /* 恢复失败不阻塞页面，状态栏已给出降级提示 */ }
   if (!state.answer) turn.bubble.innerHTML = '<span class="muted">（本轮没有文字输出）</span>';
   setBusy(false);
   loadInfo();
@@ -2373,6 +2672,7 @@ async function sessionsPanel(box) {
       open.onclick = async () => {
         statusEl.textContent = busy ? '当前任务继续在后台跑，正在切换会话…' : '正在切换会话…';
         streamEpoch += 1;
+        abortTransport();   // 切会话：立刻中止旧事件通道（旧轮的补发/轮询不再占用）
         setBusy(false);
         const r = await fetch('/api/tab/select', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: s.id})});
         const d = await r.json();
@@ -2450,21 +2750,101 @@ async function promptPanel(box) {
     ta.value = hit ? hit.content : (sel.value === (data.active || '') ? (data.content || '') : '');
   };
 }
+/* ---------------- 模型预设（v67：选中即应用 + 持久化 + 刷新保持） ---------------- */
+function applyPresetToView(p) {
+  if (!p) return;
+  if ($('pTemp')) $('pTemp').value = p.temperature;
+  if ($('pMaxTok')) $('pMaxTok').value = p.max_tokens;
+  if ($('pSteps')) $('pSteps').value = p.max_steps;
+  if ($('pThink')) $('pThink').value = (p.enable_thinking === null || p.enable_thinking === undefined) ? '' : (p.enable_thinking ? '1' : '0');
+  syncThinkingFromInfo(p.enable_thinking);
+}
+function presetSummary(p) {
+  const think = (p.enable_thinking === null || p.enable_thinking === undefined) ? '自动' : (p.enable_thinking ? '开' : '关');
+  return 'temperature=' + p.temperature + '，max_tokens=' + p.max_tokens +
+         '，max_steps=' + p.max_steps + '，思考=' + think;
+}
+async function refreshPresetSelect(sel) {
+  const d = await (await fetch('/api/model/presets')).json();
+  if (!d.ok) return;
+  presetActive = d.active || '';
+  sel.innerHTML = '';
+  const head = el('option', '', '预设'); head.value = ''; sel.appendChild(head);
+  Object.keys(d.presets || {}).sort().forEach(name => {
+    const option = el('option', '', name); option.value = name; sel.appendChild(option);
+  });
+  sel.value = presetActive;
+  sel.title = '模型预设：选中即应用并写入 .env（刷新/重启后保持）' +
+    (presetActive ? '\n当前：' + presetActive + '（' + presetSummary(d.params || {}) + '）' : '');
+  return d;
+}
 async function initPresets() {
   try {
-    const d = await (await fetch('/api/model/presets')).json();
-    if (!d.ok || !$('btnThink')) return;
-    const sel = document.createElement('select');
-    sel.className = 'field'; sel.id = 'presetSelect'; sel.style.maxWidth = '90px';
-    const h = el('option', '', '预设'); h.value = ''; sel.appendChild(h);
-    Object.keys(d.presets || {}).forEach(name => { const o = el('option', '', name); o.value = name; sel.appendChild(o); });
-    $('btnThink').parentNode.insertBefore(sel, $('btnThink'));
+    const anchor = $('btnThink') || $('btnModel');
+    if (!anchor) return;
+    let sel = $('presetSelect');
+    if (!sel) {
+      sel = document.createElement('select');
+      sel.className = 'field'; sel.id = 'presetSelect';
+      sel.style.maxWidth = '96px';
+      anchor.parentNode.insertBefore(sel, anchor);
+    }
+    await refreshPresetSelect(sel);
     sel.onchange = async () => {
-      if (!sel.value) return;
-      const r = await (await fetch('/api/model/presets', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action:'apply', name:sel.value})})).json();
-      statusEl.textContent = r.ok ? '已应用预设：' + r.applied : ('失败：' + (r.error || ''));
-      sel.value = ''; loadInfo();
+      const name = sel.value;
+      if (!name) return;
+      statusEl.textContent = '正在应用预设：' + name + '…';
+      try {
+        const r = await (await fetch('/api/model/presets', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: 'apply', name})
+        })).json();
+        if (!r.ok) {
+          statusEl.textContent = '应用预设失败：' + (r.error || '');
+          sel.value = presetActive;
+          return;
+        }
+        presetActive = r.applied || name;
+        sel.value = presetActive;
+        await refreshPresetSelect(sel);
+        applyPresetToView(r.params || {});
+        statusEl.textContent = '已应用预设：' + presetActive + '（' + presetSummary(r.params || {}) + '）' +
+          (r.persisted ? '；已写入 .env，刷新/重启后保持' : '；写入 .env 失败，仅本次生效');
+        loadInfo();
+      } catch (e) {
+        statusEl.textContent = '应用预设失败：' + e;
+        sel.value = presetActive;
+      }
     };
+    // 「存为预设」：把当前运行参数保存成命名预设
+    if (!$('btnPresetSave')) {
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'ghost'; saveBtn.id = 'btnPresetSave'; saveBtn.textContent = '存为预设';
+      saveBtn.title = '把当前运行参数（temperature/max_tokens/max_steps/思考）保存成一个预设';
+      saveBtn.onclick = async () => {
+        const name = prompt('预设名称（例如：我的常用）', presetActive || '我的预设');
+        if (!name) return;
+        const values = {
+          temperature: parseFloat($('pTemp') ? $('pTemp').value : info.temperature),
+          max_tokens: parseInt($('pMaxTok') ? $('pMaxTok').value : info.max_tokens, 10),
+          max_steps: parseInt($('pSteps') ? $('pSteps').value : info.max_steps, 10),
+          enable_thinking: (function () {
+            const v = $('pThink') ? $('pThink').value : '';
+            if (v === '1') return true;
+            if (v === '0') return false;
+            return (typeof info !== 'undefined' && info && info.thinking !== undefined) ? info.thinking : null;
+          })()
+        };
+        const r = await (await fetch('/api/model/presets', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: 'save', name, params: values})
+        })).json();
+        if (!r.ok) { statusEl.textContent = '保存预设失败：' + (r.error || ''); return; }
+        await refreshPresetSelect(sel);
+        statusEl.textContent = '已保存预设：' + r.saved + '（选中下拉框即可应用）';
+      };
+      anchor.parentNode.insertBefore(saveBtn, anchor);
+    }
   } catch (e) {}
 }
 

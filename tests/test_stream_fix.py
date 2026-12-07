@@ -77,7 +77,7 @@ class InterruptLLM:
         self.calls = 0
         self.last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
-    def stream(self, messages, tools):
+    def stream(self, messages, tools, max_tokens=None):
         self.calls += 1
         if self.calls == 1:
             raise LLMStreamError("模拟断流", partial=True)
