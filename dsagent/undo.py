@@ -10,6 +10,14 @@ from pathlib import Path
 
 MAX_SNAPSHOTS = 50
 MAX_FILE_BYTES = 20 * 1024 * 1024
+# v67.3 提速：超过该大小的文件不再做逐行 diff（避免写大文件时 difflib 拖慢几秒）
+FAST_DIFF_MAX_BYTES = 256 * 1024
+
+
+def _format_kb(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / 1024 / 1024:.1f} MB"
+    return f"{size / 1024:.1f} KB"
 
 
 def _dir(workspace: Path) -> Path:
@@ -104,19 +112,52 @@ def _new_content(tool: str, args: dict) -> str | None:
 
 
 def preview_diff(workspace: Path, tool: str, args: dict) -> str:
-    """写操作前：旧文件 vs 新内容的 unified diff（最多 2000 字）。"""
+    """写操作前：旧文件 vs 新内容的 unified diff（最多 2000 字）。
+
+    v67.3 提速：
+    - `append_file` 不再把整个文件读进来做 diff（追加就是追加，逐行 diff 没意义），
+      改成"加了多少字符、文件从多大变多大 + 追加内容开头"；
+    - `write_file` 覆盖大文件（>256KB）时不做 difflib，只给大小变化摘要。
+    """
     try:
         path = Path(str(args.get("path") or ""))
         if not path.is_absolute():
             path = Path(workspace) / path
-        if tool == "edit_file":
-            old = str(args.get("old_text") or "")
-            new = str(args.get("new_text") or "")
-        else:
+        if tool == "append_file":
+            content = _new_content(tool, args) or ""
+            try:
+                before = path.stat().st_size if path.is_file() else 0
+            except OSError:
+                before = 0
+            after = before + len(content.encode("utf-8"))
+            head = content.strip().replace("\n", " ⏎ ")[:240]
+            return (
+                f"[写入预览] 追加到 {path.name}：+{len(content)} 字符"
+                f"（{_format_kb(before)} → {_format_kb(after)}）"
+                + (f"\n+ {head}…" if head else "")
+            )
+        if tool == "write_file":
+            new = str(args.get("content") or "")
+            try:
+                before = path.stat().st_size if path.is_file() else 0
+            except OSError:
+                before = 0
+            new_bytes = len(new.encode("utf-8"))
+            if before > FAST_DIFF_MAX_BYTES or new_bytes > FAST_DIFF_MAX_BYTES:
+                head = new.strip().replace("\n", " ⏎ ")[:240]
+                return (
+                    f"[写入预览] 整体覆盖 {path.name}"
+                    f"（{_format_kb(before)} → {_format_kb(new_bytes)}，大文件不展示逐行 diff）"
+                    + (f"\n{head}…" if head else "")
+                )
             old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-            new = _new_content(tool, args) or ""
-            if tool == "append_file":
-                new = old + new
+            diff = _unified(old, new, tool)
+            return "[写入预览]\n" + diff if diff else ""
+        if tool == "edit_file":
+            old = str(args.get("old_text") or args.get("old_string") or "")
+            new = str(args.get("new_text") or args.get("new_string") or "")
+        else:
+            return ""
         if not new:
             return ""
         diff = _unified(old, new, tool)
@@ -126,7 +167,10 @@ def preview_diff(workspace: Path, tool: str, args: dict) -> str:
 
 
 def diff_after(workspace: Path, path: str, snapshot_id: str | None) -> str:
-    """写完后对比快照，返回差异（用于工具结果里展示）。"""
+    """写完后对比快照，返回差异（用于工具结果里展示）。
+
+    v67.3 提速：先看文件大小，大文件直接给"从多大变多大"摘要，不读全文、不跑 difflib。
+    """
     try:
         if not snapshot_id:
             return ""
@@ -135,8 +179,17 @@ def diff_after(workspace: Path, path: str, snapshot_id: str | None) -> str:
         if not entry:
             return ""
         backup = _dir(workspace) / entry["backup"]
+        target = Path(entry["path"])
+        try:
+            old_size = backup.stat().st_size
+            new_size = target.stat().st_size
+        except OSError:
+            return ""
+        if old_size > FAST_DIFF_MAX_BYTES or new_size > FAST_DIFF_MAX_BYTES:
+            return (f"\n[本次改动] 大文件整体写入（{_format_kb(old_size)} → "
+                    f"{_format_kb(new_size)}），不展示逐行 diff")
         old = backup.read_text(encoding="utf-8", errors="replace")
-        new = Path(entry["path"]).read_text(encoding="utf-8", errors="replace")
+        new = target.read_text(encoding="utf-8", errors="replace")
         diff = _unified(old, new, path)
         return "\n[本次改动]\n" + diff if diff else ""
     except Exception:  # noqa: BLE001

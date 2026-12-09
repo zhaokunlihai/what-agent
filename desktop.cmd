@@ -1,19 +1,19 @@
 @echo off
+chcp 65001 >nul 2>nul
 rem ============================================================
 rem dsagent desktop shell (v67) - double-click entry
-rem Ë«»÷±¾ÎÄ¼þ£º´ò¿ª pywebview Ô­Éú´°¿Ú£¬´°¿ÚÀï¾ÍÊÇÍêÕûµÄ Web ¿ØÖÆÌ¨¡£
-rem ºó¶Ë×Ô¶¯Ì½²â£ºÒÑÓÐ dsagent ·þÎñ¾Í¸´ÓÃ£»Ã»ÓÐ¾ÍÓÃ×Ó½ø³ÌÆô¶¯£»
-rem ÍË³öÊ±Ö»¹Ø±Õ"±¾´Î×Ô¼ºÆô¶¯µÄ"ºó¶Ë£¬¾ø²»É±ÓÃ»§ÒÑÓÐµÄ·þÎñ¡£
+rem åŒå‡»æœ¬æ–‡ä»¶ï¼šæ‰“å¼€ pywebview åŽŸç”Ÿçª—å£ï¼Œçª—å£é‡Œå°±æ˜¯å®Œæ•´çš„ Web æŽ§åˆ¶å°ã€‚
+rem åŽç«¯è‡ªåŠ¨æŽ¢æµ‹ï¼šå·²æœ‰ dsagent æœåŠ¡å°±å¤ç”¨ï¼›æ²¡æœ‰å°±ç”¨å­è¿›ç¨‹å¯åŠ¨ï¼›
+rem é€€å‡ºæ—¶åªå…³é—­"æœ¬æ¬¡è‡ªå·±å¯åŠ¨çš„"åŽç«¯ï¼Œç»ä¸æ€ç”¨æˆ·å·²æœ‰çš„æœåŠ¡ã€‚
 rem
-rem ³£ÓÃ²ÎÊý£¨Ô­Ñù´«¸ø python -m dsagent.desktop£©£º
-rem   desktop.cmd --port 8766       »»¶Ë¿Ú
-rem   desktop.cmd --browser         Ö±½ÓÓÃÏµÍ³ä¯ÀÀÆ÷´ò¿ª
-rem   desktop.cmd --no-backend      Ö»Á¬ÒÑÓÐºó¶Ë£¬²»×Ô¶¯Æô¶¯
-rem   desktop.cmd --smoke           ×Ô¼ì£¨²»µ¯´°¿Ú£¬ÅÅÕÏÓÃ£©
-rem   desktop.cmd --dry-run         Ö»´òÓ¡Æô¶¯¼Æ»®
-rem ÏêÏ¸ËµÃ÷£ºdocs\desktop-shell.md
+rem å¸¸ç”¨å‚æ•°ï¼ˆåŽŸæ ·ä¼ ç»™ python -m dsagent.desktopï¼‰ï¼š
+rem   desktop.cmd --port 8766       æ¢ç«¯å£
+rem   desktop.cmd --browser         ç›´æŽ¥ç”¨ç³»ç»Ÿæµè§ˆå™¨æ‰“å¼€
+rem   desktop.cmd --no-backend      åªè¿žå·²æœ‰åŽç«¯ï¼Œä¸è‡ªåŠ¨å¯åŠ¨
+rem   desktop.cmd --smoke           è‡ªæ£€ï¼ˆä¸å¼¹çª—å£ï¼ŒæŽ’éšœç”¨ï¼‰
+rem   desktop.cmd --dry-run         åªæ‰“å°å¯åŠ¨è®¡åˆ’
+rem è¯¦ç»†è¯´æ˜Žï¼šdocs\desktop-shell.md
 rem ============================================================
-chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 set "PYTHONUTF8=1"

@@ -567,11 +567,26 @@ def run_schema_tests() -> None:
     check("schema 参数结构未改动（只许改描述/示例）", not structure_bad,
           str(structure_bad[:3]))
 
-    after = len(json.dumps(TOOL_SCHEMAS, ensure_ascii=False))
-    check("schema 比改动前更短（瘦身）", after < SCHEMA_CHARS_BEFORE,
+    # v67.6 新增了 project_overview / read_many 两个工具，schema 总量会变大；
+    # 「瘦身」只针对 v67 原有 22 个工具比较（新工具单列检查有示例即可）。
+    _new_tools = {"project_overview", "read_many"}
+    _origin_schemas = [
+        item for item in TOOL_SCHEMAS
+        if (item.get("function") or {}).get("name") not in _new_tools
+    ]
+    check("v67.6 新增工具（project_overview/read_many）不算进瘦身基线",
+          len(_origin_schemas) == len(TOOL_SCHEMAS) - 2,
+          f"{len(_origin_schemas)}/{len(TOOL_SCHEMAS)}")
+    after = len(json.dumps(_origin_schemas, ensure_ascii=False))
+    check("schema 比改动前更短（瘦身，仅原有工具）", after < SCHEMA_CHARS_BEFORE,
           f"{SCHEMA_CHARS_BEFORE} → {after}（-{SCHEMA_CHARS_BEFORE - after}）")
-    check("schema 瘦身 ≥5%", after <= int(SCHEMA_CHARS_BEFORE * 0.95),
+    check("schema 瘦身 ≥5%（仅原有工具）", after <= int(SCHEMA_CHARS_BEFORE * 0.95),
           f"{SCHEMA_CHARS_BEFORE} → {after}")
+    check("新增工具 description 也带示例", all(
+        "示例" in ((item.get("function") or {}).get("description") or "")
+        for item in TOOL_SCHEMAS
+        if (item.get("function") or {}).get("name") in _new_tools
+    ))
 
 
 # ============================ 截断检测（loop 级）============================

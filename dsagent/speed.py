@@ -292,6 +292,24 @@ _KEYWORD_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
     "历史": ("history_search",),
 }
 
+# v67.6：用户说"读整个项目/很多文件"时，首轮就放开批量读工具
+_KEYWORD_TOOL_GROUPS.update({
+    "项目": ("project_overview", "read_many"),
+    "工程": ("project_overview", "read_many"),
+    "代码库": ("project_overview", "read_many"),
+    "整个": ("project_overview", "read_many"),
+    "repo": ("project_overview", "read_many"),
+    "project": ("project_overview", "read_many"),
+    "overview": ("project_overview", "read_many"),
+    "概览": ("project_overview", "read_many"),
+    "全部文件": ("read_many",),
+    "所有文件": ("read_many",),
+    "很多文件": ("read_many",),
+    "多个文件": ("read_many",),
+    "多文件": ("read_many",),
+    "批量读": ("read_many",),
+})
+
 _REMOTE_TOOL_HINTS = ("remote", "ssh")
 
 

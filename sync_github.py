@@ -17,6 +17,14 @@ import os
 import pathlib
 import subprocess
 import time
+import sys
+
+# 编码统一 UTF-8（Windows 控制台/管道默认 GBK 会让中文/✅ 崩）
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except (AttributeError, ValueError):
+        pass
 
 ROOT = pathlib.Path(__file__).resolve().parent
 OWNER = os.getenv("GITHUB_SYNC_OWNER", "zhaokunlihai")

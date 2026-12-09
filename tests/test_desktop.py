@@ -10,7 +10,7 @@
 6. WebView2 检测（注册表/模拟缺失）；
 7. --smoke / --dry-run 子进程退出码与输出、不产生副作用；
 8. Windows Job Object 兜底清理（关句柄连带结束后端）；
-9. 交付资产：desktop.cmd（GBK/CRLF/chcp 65001）、requirements 追加、文档；
+9. 交付资产：desktop.cmd（UTF-8/CRLF/chcp 65001）、requirements 追加、文档；
 10. 真实 pywebview/WebView2：在子进程里创建 **隐藏窗口** 探测（不弹窗、不抢焦点），
     能创建且触发 shown/loaded 即通过；无交互桌面/无 WebView2/创建失败时 SKIP 而不是 FAIL
     （设置 DSAGENT_DESKTOP_TEST_GUI=0 可显式跳过）。
@@ -770,11 +770,11 @@ def test_assets() -> None:
         check("desktop.cmd 无 UTF-8 BOM", not raw.startswith(b"\xef\xbb\xbf"))
         check("desktop.cmd 使用 CRLF 换行", raw.count(b"\r\n") >= 30, f"crlf={raw.count(b'\r\n')}")
         try:
-            text = raw.decode("gbk")
+            text = raw.decode("utf-8")
             gbk_ok = True
         except UnicodeDecodeError:
             text, gbk_ok = "", False
-        check("desktop.cmd 可按 GBK 解码（中文注释与现有 .cmd 风格一致）", gbk_ok)
+        check("desktop.cmd 可按 UTF-8 解码（v67.8 起统一 UTF-8）", gbk_ok)
         check("desktop.cmd 设置 chcp 65001", "chcp 65001" in text)
         check("desktop.cmd 调用 _pick-python.cmd", "_pick-python.cmd" in text)
         check("desktop.cmd 设置 PYTHONUTF8", "PYTHONUTF8" in text)

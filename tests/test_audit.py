@@ -151,6 +151,7 @@ def main() -> int:
     full = dict(os.environ)
     full.update({"DEEPSEEK_API_KEY": "x", "DSAGENT_NO_AUDIT": "1"})
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
                           env=full, timeout=60)
     check("DSAGENT_NO_AUDIT=1 关闭", proc.stdout.strip().endswith("False"),
           proc.stdout.strip()[-20:])

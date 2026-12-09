@@ -16,6 +16,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 编码统一 UTF-8（Windows 控制台/管道默认 GBK 会让中文/✅ 崩）
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except (AttributeError, ValueError):
+        pass
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -78,7 +85,8 @@ def main() -> int:
     print(f"使用 Python：{python}")
     try:
         version = subprocess.run([str(python), "-c", "import sys; print(sys.version.split()[0])"],
-                                 capture_output=True, text=True, timeout=30).stdout.strip()
+                                 capture_output=True, text=True, timeout=30,
+                                 encoding="utf-8", errors="replace").stdout.strip()
         if version:
             print(f"Python 版本：{version}")
     except Exception:  # noqa: BLE001

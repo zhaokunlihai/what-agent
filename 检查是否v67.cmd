@@ -1,38 +1,38 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-chcp 936 >nul 2>nul
+chcp 65001 >nul 2>nul
 echo ============================================================
-echo   ¼ì²éÊÇ·ñÒÑ½âÑ¹ v67£¨·ÅÏîÄ¿¸ùÄ¿Â¼Ë«»÷ / »òÔÚ cmd ÀïÔËÐÐ£©
+echo   æ£€æŸ¥æ˜¯å¦å·²è§£åŽ‹ v67ï¼ˆæ”¾é¡¹ç›®æ ¹ç›®å½•åŒå‡» / æˆ–åœ¨ cmd é‡Œè¿è¡Œï¼‰
 echo ============================================================
 set "MISS=0"
-call :check "dsagent\speed.py" "ÌáËÙÄ£¿é dsagent\speed.py"
-call :check "dsagent\desktop.py" "×ÀÃæ¿Ç dsagent\desktop.py"
-call :check "dsagent\desktop_launcher.py" "exe Æô¶¯Æ÷Ô´Âë dsagent\desktop_launcher.py"
-call :check "DSAGENT-Desktop.exe" "×ÀÃæ°æ exe DSAGENT-Desktop.exe"
-call :check "desktop.cmd" "×ÀÃæÈë¿Ú desktop.cmd"
-call :check "tests\data\param-replay-v67.jsonl" "²ÎÊý»Ø·Å fixtures"
-call :check "tests\run_all.py" "È«Á¿²âÊÔÈë¿Ú tests\run_all.py"
-call :check "docs\desktop-shell.md" "×ÀÃæ¿ÇÎÄµµ docs\desktop-shell.md"
+call :check "dsagent\speed.py" "æé€Ÿæ¨¡å— dsagent\speed.py"
+call :check "dsagent\desktop.py" "æ¡Œé¢å£³ dsagent\desktop.py"
+call :check "dsagent\desktop_launcher.py" "exe å¯åŠ¨å™¨æºç  dsagent\desktop_launcher.py"
+call :check "DSAGENT-Desktop.exe" "æ¡Œé¢ç‰ˆ exe DSAGENT-Desktop.exe"
+call :check "desktop.cmd" "æ¡Œé¢å…¥å£ desktop.cmd"
+call :check "tests\data\param-replay-v67.jsonl" "å‚æ•°å›žæ”¾ fixtures"
+call :check "tests\run_all.py" "å…¨é‡æµ‹è¯•å…¥å£ tests\run_all.py"
+call :check "docs\desktop-shell.md" "æ¡Œé¢å£³æ–‡æ¡£ docs\desktop-shell.md"
 if exist "offline-wheels-addon" goto addon_ok
 if exist "output\offline-wheels-addon" goto addon_ok
 if exist "output\offline-wheels-addon-v67" goto addon_ok
-echo   [È±] ÀëÏßÔöÁ¿ÒÀÀµ offline-wheels-addon\
+echo   [ç¼º] ç¦»çº¿å¢žé‡ä¾èµ– offline-wheels-addon\
 set /a MISS+=1
 goto addon_done
 :addon_ok
-echo   [OK] ÀëÏßÔöÁ¿ÒÀÀµ offline-wheels-addon\
+echo   [OK] ç¦»çº¿å¢žé‡ä¾èµ– offline-wheels-addon\
 :addon_done
 echo.
 if "%MISS%"=="0" (
-  echo [½áÂÛ] ÎÄ¼þ²ãÃæÒÑ¾­ÊÇ v67£¬¿ÉÒÔ¼ÌÐø£º°²×°ÀëÏßÒÀÀµ.cmd  ^>  run-web.cmd »òË«»÷ DSAGENT-Desktop.exe
+  echo [ç»“è®º] æ–‡ä»¶å±‚é¢å·²ç»æ˜¯ v67ï¼Œå¯ä»¥ç»§ç»­ï¼šå®‰è£…ç¦»çº¿ä¾èµ–.cmd  ^>  run-web.cmd æˆ–åŒå‡» DSAGENT-Desktop.exe
 ) else (
-  echo [½áÂÛ] È±ÉÙ %MISS% Ïî£ºÃ»½âÑ¹ºÃ£¬»òÕß½âÑ¹µ½ÁË×ÓÎÄ¼þ¼Ð¡£
-  echo        °Ñ dsagent-update-20261207-v67.zip ÀïµÄÄÚÈÝÖ±½Ó¸²¸Çµ½ÏîÄ¿¸ùÄ¿Â¼ÔÙÊÔ¡£
+  echo [ç»“è®º] ç¼ºå°‘ %MISS% é¡¹ï¼šæ²¡è§£åŽ‹å¥½ï¼Œæˆ–è€…è§£åŽ‹åˆ°äº†å­æ–‡ä»¶å¤¹ã€‚
+  echo        æŠŠ dsagent-update-20261207-v67.zip é‡Œçš„å†…å®¹ç›´æŽ¥è¦†ç›–åˆ°é¡¹ç›®æ ¹ç›®å½•å†è¯•ã€‚
 )
 echo.
-echo ×¢Òâ£ºÎÄ¼þ¶ÔÁË»¹ÒªÖØÆô run-web.cmd ²¢°´ Ctrl+F5£¬ä¯ÀÀÆ÷Àï²Å»áÊÇÐÂ°æ½çÃæ¡£
-echo       ÐÂ°æ±êÖ¾£º¶¥²¿ÓÐ¡¸Ô¤Éè¡¹ÏÂÀ­ + Í¨µÀ±êÊ¶£»/api/tab/info ÀïÓÐ transport ×Ö¶Î¡£
+echo æ³¨æ„ï¼šæ–‡ä»¶å¯¹äº†è¿˜è¦é‡å¯ run-web.cmd å¹¶æŒ‰ Ctrl+F5ï¼Œæµè§ˆå™¨é‡Œæ‰ä¼šæ˜¯æ–°ç‰ˆç•Œé¢ã€‚
+echo       æ–°ç‰ˆæ ‡å¿—ï¼šé¡¶éƒ¨æœ‰ã€Œé¢„è®¾ã€ä¸‹æ‹‰ + é€šé“æ ‡è¯†ï¼›/api/tab/info é‡Œæœ‰ transport å­—æ®µã€‚
 echo.
 if /i "%~1"=="--no-pause" exit /b 0
 pause
@@ -43,6 +43,6 @@ if exist "%~1" (
   echo   [OK] %~2
   exit /b 0
 )
-echo   [È±] %~2
+echo   [ç¼º] %~2
 set /a MISS+=1
 exit /b 1

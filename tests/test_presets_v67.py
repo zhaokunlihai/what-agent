@@ -218,7 +218,7 @@ def test_frontend() -> None:
     if node:
         script = pathlib.Path(tempfile.gettempdir()) / "dsagent_presets_check.js"
         script.write_text(js, encoding="utf-8")
-        proc = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+        proc = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         check("内联 JS node --check 通过", proc.returncode == 0,
               (proc.stderr or "")[:200].replace("\n", " "))
         script.unlink(missing_ok=True)

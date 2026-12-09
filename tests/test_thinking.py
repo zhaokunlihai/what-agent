@@ -76,6 +76,7 @@ def env_config(env: dict) -> Config:
         % (ROOT, tempfile.gettempdir())
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
                           env=full, timeout=60)
     if proc.returncode != 0:
         return None

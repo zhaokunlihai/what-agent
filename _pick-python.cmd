@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul 2>nul
 rem Pick a usable Python interpreter into PYTHON_EXE (must persist to caller)
 rem Priority:
 rem   1) DSAGENT_PYTHON env var (full path to python.exe)

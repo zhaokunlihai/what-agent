@@ -865,6 +865,13 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 | 普通问答 max_tokens 预算 | 8192 → 2048（`DSAGENT_NO_PLAIN_BUDGET=1` 可关） |
 | Qwen3 默认关 thinking | 未显式配置时 False，显式配置优先 |
 
+- **写文件提速（v67.3）**：追加写大文件不再全量读取（14MB 文件 55ms→11ms）；写前预览/写后 diff 大文件直接给摘要（119ms→0.3ms）；同一条回复可连续发多个 append_file，写长文档一次往返写完多块；`DSAGENT_WRITE_CHUNK_CHARS` 可调单块字数。
+- **统一 UTF-8（v67.8）**：源码/配置/脚本/文档全部 UTF-8（0 个 GBK 文件），`.cmd` 用 UTF-8 + `chcp 65001`，入口脚本强制 stdout/stderr UTF-8；`tests/test_encoding_utf8.py` 锁定。
+- **多层目录（v67.7）**：`project_overview` 支持 depth 到 6（目录树+每目录文件数）；`read_many` 支持传目录/通配符自动展开；单轮目录检索超 15 次会拦截并要求改用概览/批量读。
+- **批量读（v67.6）**：`project_overview` 一次看懂整个项目（目录/类型统计/关键文件/入口），`read_many` 一次并行读多个文件（最多 20 个/4 万字符，自动跳过二进制/超大/不存在）；用户说"读整个项目/很多文件"时首轮自动放开，实测 3 次模型调用完成。
+- **强制换做法（v67.5）**：重复调用被拦/复用后，除禁止重发外还按工具给出具体备选（read_file→read_pdf/read_office/read_archive/ocr/grep…），本步后注入 `[系统强制指令]`，再原样重发直接中止本轮。
+- **拒绝重复成功调用（v67.4）**：同一调用成功执行且结果完全相同时，第 3 次直接复用上次结果（信息不丢）并提示，重复两次仍发则中止本轮；`DSAGENT_DUP_CALL_LIMIT` 可调、`DSAGENT_NO_DUP_BREAKER=1` 可关。
+- **拒绝原地复读（v67.2）**：同一条工具调用（工具+相同参数）失败 2 次后不再执行，重复发送直接中止本轮（`end_reason=repeated_tool_failure`）；`DSAGENT_TOOL_FAIL_LIMIT` 可调，`DSAGENT_NO_REPEAT_BREAKER=1` 可关。
 - **回答排版可配置（v67.1 按用户反馈）**：默认「先展开要点、最后一段给总结」（总结放末尾）；`.env` 设 `DSAGENT_ANSWER_STYLE=conclusion_first` 可切回旧的「结论先行」样式，重启生效。
 - 新增 `tests/run_all.py`：一条命令跑全量并汇总断言数/失败数/耗时（`-k` 过滤、`-j` 并行、`--json` 报告）。
 

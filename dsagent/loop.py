@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -54,6 +56,7 @@ from .skills import (
 )
 from .tools import (
     CHUNK_WRITE_HINT,
+    MULTI_WRITE_HINT,
     NEEDS_APPROVAL,
     PARALLEL_TASK_TOOL,
     TASK_TOOL,
@@ -69,6 +72,103 @@ from .ui import UI
 
 # 这些工具是只读的，可以在同一轮里并行执行
 PARALLEL_SAFE = {"read_file", "list_files", "grep"}
+
+
+def _repeat_fail_limit() -> int:
+    """同一条工具调用（工具+参数完全相同）的累计失败阈值（v67.2 硬熔断）。
+
+    默认 2：第 1 次失败、第 2 次仍失败后，第 3 次发送相同调用会被**直接拦截不执行**，
+    避免小模型"明明报错还反复重发同一条命令"原地打转。
+    `DSAGENT_TOOL_FAIL_LIMIT=3` 可调大；`DSAGENT_NO_REPEAT_BREAKER=1` 关闭硬熔断。
+    """
+    if (os.getenv("DSAGENT_NO_REPEAT_BREAKER") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return 0
+    try:
+        value = int((os.getenv("DSAGENT_TOOL_FAIL_LIMIT") or "2").strip())
+    except ValueError:
+        value = 2
+    return max(1, min(value, 5))
+
+
+def _call_signature(name: str, arguments: str) -> str:
+    """规范化调用签名：工具名 + 排序后的参数 JSON（空格/顺序不同也算同一条调用）。"""
+    try:
+        data = parse_arguments(arguments)
+        if isinstance(data, dict):
+            return name + ":" + json.dumps(data, ensure_ascii=False, sort_keys=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return name + ":" + str(arguments).strip()
+
+
+def _dup_call_limit() -> int:
+    """同一条**成功**调用（工具+参数+结果都相同）的复用阈值（v67.4）。
+
+    默认 2：同一调用成功执行 2 次、结果完全一样后，第 3 次不再执行，直接把上次结果
+    连同提示回灌（既不丢信息、也不浪费一次执行）；再重复发送两次则中止本轮。
+    `DSAGENT_DUP_CALL_LIMIT=3` 可调大；`DSAGENT_NO_DUP_BREAKER=1` 关闭。
+    """
+    if (os.getenv("DSAGENT_NO_DUP_BREAKER") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return 0
+    try:
+        value = int((os.getenv("DSAGENT_DUP_CALL_LIMIT") or "2").strip())
+    except ValueError:
+        value = 2
+    return max(1, min(value, 5))
+
+
+def _result_digest(text: str) -> str:
+    return hashlib.sha1(str(text).encode("utf-8", "replace")).hexdigest()
+
+
+# v67.5：拦截重复调用时，不只"停"，还要**命令模型换用别的工具/做法**（给它具体备选）
+_TOOL_ALTERNATIVES: dict[str, list[str]] = {
+    "read_file": [
+        "read_pdf（PDF 文件）",
+        "read_office（Word/Excel/PPT）",
+        "read_archive（zip/tar 压缩包内部）",
+        "ocr（扫描件/图片文字）",
+        "grep（只找内容不整读）",
+        "find_files/list_files（先定位真实路径）",
+    ],
+    "read_pdf": ["read_pdf mode=outline 先看结构再指定 pages", "ocr（扫描件）",
+                 "read_office（其实是 docx/xlsx 时）"],
+    "read_office": ["read_office mode=outline 先看结构", "read_pdf（其实是 PDF 时）",
+                    "填模板/合并类任务改用 fill_template/merge_files"],
+    "read_archive": ["read_archive action=list 先列成员，再 action=read member=成员名",
+                     "ocr（压缩包里是扫描件时）", "read_pdf/read_office（压缩包里是文档时）"],
+    "list_files": ["find_files（按文件名模式找）", "grep（按内容找）", "read_file（确认后直接读）"],
+    "find_files": ["list_files（看目录）", "grep（按内容找）", "向用户要更具体的路径/文件名"],
+    "grep": ["find_files（按文件名找）", "read_file（已知路径时直接读）", "list_files（先看目录）"],
+    "run_shell": ["find_files/grep（能定位就不用跑命令）", "read_file（看内容）",
+                  "write_file/edit_file（要写文件就用写工具，别用 echo/printf）"],
+    "read_image": ["ocr（要文字）", "list_files/find_files（确认图片路径）"],
+    "ocr": ["read_image（多模态模型能直接看图）", "read_pdf（PDF 有文本层时）"],
+}
+
+# v67.7：目录/检索类工具（容易"一层层列目录"绕圈）——单轮次数超限就拦，命令改用 overview/批量读
+_TRAVERSAL_TOOLS = frozenset({"list_files", "find_files", "grep", "project_overview"})
+
+
+def _max_traversal_calls() -> int:
+    """单轮允许的目录/检索调用次数（默认 15；设 0 关闭）。"""
+    try:
+        value = int((os.getenv("DSAGENT_MAX_TRAVERSAL_CALLS") or "15").strip())
+    except ValueError:
+        value = 15
+    return max(0, min(value, 200))
+
+
+_DEFAULT_ALTERNATIVES = [
+    "换参数（按错误里的允许字段/候选路径改）",
+    "换工具（先 find_files/list_files/grep 定位）",
+    "直接基于已有结果回答，或向用户说明卡点",
+]
+
+
+def _alternatives_for(tool_name: str) -> list[str]:
+    return _TOOL_ALTERNATIVES.get(tool_name) or _DEFAULT_ALTERNATIVES
+
 
 # v67 提速：内置工具名集合。只有内置工具参与“按需暴露”筛选，
 # TASK_TOOL / PARALLEL_TASK_TOOL / MCP 工具是能力级工具，任何一步都保留。
@@ -614,6 +714,7 @@ class Agent:
                                     "[自动接力] 上一次输出在网络层被中断，已输出的部分可能不完整。"
                                     "请从中断处继续写，不要重复已经输出的内容；"
                                     "长文档请分块写（write_file 首块 + append_file 追加）。"
+                                    + MULTI_WRITE_HINT
                                 ),
                             }
                         )
@@ -799,6 +900,55 @@ class Agent:
         last_signature: tuple[str, str] | None = None
         last_reminder_step = -10
         self._hit_step_limit = False
+        # v67.2 硬熔断：同一 (工具 + 相同参数) 反复失败时不再执行，防止原地复读
+        fail_limit = _repeat_fail_limit()
+        failed_calls: dict[str, tuple[int, str]] = {}
+        blocked_calls: dict[str, int] = {}
+        repeat_abort = False
+        abort_answer = ""
+        abort_tool = ""
+        abort_failures = 0
+
+        def _note_result(tool_name: str, tool_args: str, ok_flag: bool, output_text: str) -> None:
+            if not fail_limit:
+                return
+            sig = _call_signature(tool_name, tool_args)
+            if ok_flag:
+                failed_calls.pop(sig, None)
+                blocked_calls.pop(sig, None)
+            else:
+                prev = failed_calls.get(sig, (0, ""))[0]
+                failed_calls[sig] = (prev + 1, str(output_text))
+
+        # v67.4 重复成功调用：同一调用 + 结果完全相同 → 复用结果、不再重复执行
+        dup_limit = _dup_call_limit()
+        dup_calls: dict[str, tuple[int, str, str]] = {}   # sig -> (次数, 结果 hash, 结果摘录)
+        dup_blocks: dict[str, int] = {}
+        dup_abort = False
+        dup_abort_answer = ""
+        dup_abort_tool = ""
+        dup_abort_times = 0
+        # v67.7 目录遍历绕圈保护
+        traversal_limit = _max_traversal_calls()
+        traversal_count = 0
+        traversal_blocks = 0
+        traversal_abort = False
+        traversal_abort_answer = ""
+
+        def _note_dup(tool_name: str, tool_args: str, ok_flag: bool, output_text: str) -> None:
+            if not dup_limit:
+                return
+            sig = _call_signature(tool_name, tool_args)
+            if not ok_flag:
+                # 失败有单独的失败熔断，成功调用的重复计数清掉即可
+                dup_calls.pop(sig, None)
+                return
+            digest = _result_digest(output_text)
+            prev = dup_calls.get(sig)
+            if prev and prev[1] == digest:
+                dup_calls[sig] = (prev[0] + 1, digest, str(output_text)[:400])
+            else:
+                dup_calls[sig] = (1, digest, str(output_text)[:400])
 
         for step in range(1, self.cfg.max_steps + 1):
             self._turn_steps += 1
@@ -919,8 +1069,9 @@ class Agent:
                                 "content": (
                                     "[自动接力] 上一次输出在长度上限处被截断。请改变策略，避免再次被截断：\n"
                                     "1) 长内容不要一次性输出，先写进文件（write_file 首块 + append_file 追加，每块 ≤2000 字）；\n"
-                                    "2) 对话里只给关键结论（≤2000 字）；\n"
-                                    "3) 确需继续正文时，从断点接着写，不要重复已经写过的部分。"
+                                    "2) 同一条回复里可以连续发多个 append_file，一次写完多块，不必每块等结果；\n"
+                                    "3) 对话里只给关键结论（≤2000 字）；\n"
+                                    "4) 确需继续正文时，从断点接着写，不要重复已经写过的部分。"
                                 ),
                             }
                         )
@@ -974,11 +1125,99 @@ class Agent:
                     )
                 return self.last_answer
 
-            prefetched = self._prefetch_parallel(normalized, skip_ids=set(argument_errors))
+            # v67.2：先算出"已经反复失败的相同调用"，这些不再执行（也不参与并行预取）
+            blocked_ids: dict[str, tuple[str, int, str]] = {}
+            forced_tools: list[str] = []      # v67.5：本步被拦/被复用的工具名
+            forced_alts: list[str] = []       # v67.5：对应备选做法（注入"强制指令"用）
+            if fail_limit:
+                for call in normalized:
+                    if call["id"] in argument_errors:
+                        continue
+                    sig = _call_signature(
+                        call["function"]["name"], call["function"]["arguments"]
+                    )
+                    count, last_err = failed_calls.get(sig, (0, ""))
+                    if count >= fail_limit:
+                        blocked_ids[call["id"]] = (sig, count, last_err)
+            # v67.4：同一条成功调用已执行过且结果相同 → 直接复用上次结果，不再执行
+            reused_ids: dict[str, tuple[str, int, str]] = {}
+            if dup_limit:
+                for call in normalized:
+                    if call["id"] in argument_errors or call["id"] in blocked_ids:
+                        continue
+                    sig = _call_signature(
+                        call["function"]["name"], call["function"]["arguments"]
+                    )
+                    prev = dup_calls.get(sig)
+                    if prev and prev[0] >= dup_limit:
+                        reused_ids[call["id"]] = (sig, prev[0], prev[2])
+            prefetched = self._prefetch_parallel(
+                normalized,
+                skip_ids=set(argument_errors) | set(blocked_ids) | set(reused_ids),
+            )
 
             for index, call in enumerate(normalized):
                 name = call["function"]["name"]
                 raw_args = call["function"]["arguments"]
+
+                # v67.7：目录/检索类工具单轮次数超限 → 禁止继续逐层遍历，命令改用批量读
+                if (
+                    traversal_limit
+                    and name in _TRAVERSAL_TOOLS
+                    and traversal_count >= traversal_limit
+                ):
+                    traversal_blocks += 1
+                    message = (
+                        f"【系统强制】本轮已经列目录/检索了 {traversal_count} 次，禁止继续逐层遍历。"
+                        "下一步必须改用：\n"
+                        "1) project_overview(path=目标目录, depth=4~6) 一次看多层目录；\n"
+                        '2) read_many(paths=[目录或通配符，如 "src"、"docs/**/*.md"]) 一次批量读；\n'
+                        "3) 基于已经看到的信息继续/回答，或向用户确认要读的范围。\n"
+                        "再原样重发会被系统直接中止本轮。"
+                    )
+                    self.ui.tool_start(name, _short(raw_args))
+                    self.ui.tool_result(False, "已拦截：本轮目录遍历次数超限")
+                    self._log(
+                        {
+                            "type": "tool_call",
+                            "name": name,
+                            "arguments": raw_args,
+                            "blocked_traversal": True,
+                            "calls": traversal_count,
+                        }
+                    )
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": message}
+                    )
+                    self._log(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "name": name,
+                            "ok": False,
+                            "content": message,
+                        }
+                    )
+                    self._turn_tools.append({"name": name, "ok": False, "seconds": 0.0})
+                    if traversal_blocks >= 2:
+                        traversal_abort = True
+                        traversal_abort_answer = (
+                            f"任务中止：本轮已经列目录/检索 {traversal_count} 次，"
+                            "还在继续逐层遍历（结果只会重复）。\n\n"
+                            "建议直接告诉我：要读哪个目录/哪几个文件，我用 overview + 批量读一次读完；"
+                            "或者我先按关键文件给你结论。"
+                        )
+                        for rest in normalized[index + 1:]:
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": rest["id"],
+                                    "content": "未执行：本轮已因目录遍历次数超限中止。",
+                                }
+                            )
+                    continue
+                if traversal_limit and name in _TRAVERSAL_TOOLS:
+                    traversal_count += 1
 
                 if call["id"] in argument_errors:
                     # 参数彻底修不好：不执行工具，但把错误作为工具结果回灌（历史仍是合法 JSON）
@@ -1012,6 +1251,137 @@ class Agent:
                             "content": message,
                         }
                     )
+                    _note_result(name, raw_args, False, message)
+                    continue
+
+                # v67.2 硬熔断：这条调用已经反复失败，直接拦截（不再执行）
+                blocked = blocked_ids.get(call["id"])
+                if blocked:
+                    blocked_sig, fail_count, last_error = blocked
+                    blocked_times = blocked_calls.get(blocked_sig, 0) + 1
+                    blocked_calls[blocked_sig] = blocked_times
+                    message = (
+                        "【系统强制】这条调用已被系统拦截，本次不再执行——结果不会改变，"
+                        f"禁止再次发送完全相同的调用（工具 {name} + 完全相同的参数，已失败 {fail_count} 次）。\n"
+                        f"最后一次错误：{_short(last_error, 300)}\n"
+                        "下一步**必须换一种做法**，按顺序优先选：\n"
+                        "1) 按错误提示修正参数，或改用错误里给出的候选路径/字段；\n"
+                        "2) 换用其他工具，推荐备选：" + "；".join(_alternatives_for(name)) + "；\n"
+                        "3) 向用户说明卡在哪一步、缺什么信息，然后结束本轮。\n"
+                        "禁止再次发送完全相同的调用——再发会被系统直接中止本轮。"
+                    )
+                    self.ui.tool_start(name, _short(raw_args))
+                    self.ui.tool_result(False, "已拦截重复失败调用")
+                    self._log(
+                        {
+                            "type": "tool_call",
+                            "name": name,
+                            "arguments": raw_args,
+                            "blocked_repeat": True,
+                            "failures": fail_count,
+                        }
+                    )
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": message}
+                    )
+                    self._log(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "name": name,
+                            "ok": False,
+                            "content": message,
+                        }
+                    )
+                    self._turn_tools.append({"name": name, "ok": False, "seconds": 0.0})
+                    if name not in forced_tools:
+                        forced_tools.append(name)
+                        forced_alts.extend(_alternatives_for(name))
+                    if blocked_times >= 2:
+                        # 拦了两次还在原样重发 → 直接结束本轮，别再烧步数和 token
+                        repeat_abort = True
+                        abort_tool = name
+                        abort_failures = fail_count
+                        abort_answer = (
+                            f"任务中止：工具 {name} 用相同参数连续失败 {fail_count} 次，"
+                            "并且再次发送同样的调用也不会改变结果。\n\n"
+                            f"最后一次错误：{_short(last_error, 400)}\n\n"
+                            "需要你补充或修正的信息后才能继续；也可以告诉我换个思路。"
+                        )
+                        for rest in normalized[index + 1:]:
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": rest["id"],
+                                    "content": "未执行：本轮已因重复失败中止。",
+                                }
+                            )
+                    continue
+
+                # v67.4：同一条成功调用 + 结果完全相同 → 复用上次结果，不再重复执行
+                reused = reused_ids.get(call["id"])
+                if reused:
+                    reused_sig, executed_times, excerpt = reused
+                    dup_times = dup_blocks.get(reused_sig, 0) + 1
+                    dup_blocks[reused_sig] = dup_times
+                    summary = excerpt if excerpt else "（结果为空）"
+                    message = (
+                        "【系统强制】这条调用已重复 "
+                        f"{executed_times} 次且结果完全相同，本次没有重复执行（已复用上次结果），"
+                        "也**禁止再次发送同一条调用**。\n"
+                        "---- 上次结果（摘录）----\n"
+                        + _short(summary, 600)
+                        + "\n----\n"
+                        "下一步必须二选一：\n"
+                        "1) 基于上面这份结果继续/直接回答用户；\n"
+                        "2) 换一种做法：" + "；".join(_alternatives_for(name)) + "。\n"
+                        "再原样重发会被系统直接中止本轮。"
+                    )
+                    self.ui.tool_start(name, _short(raw_args))
+                    self.ui.tool_result(True, "已复用上次结果（未重复执行）")
+                    self._log(
+                        {
+                            "type": "tool_call",
+                            "name": name,
+                            "arguments": raw_args,
+                            "duplicate_reused": True,
+                            "executed_times": executed_times,
+                        }
+                    )
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": message}
+                    )
+                    self._log(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "name": name,
+                            "ok": True,
+                            "content": message,
+                        }
+                    )
+                    self._turn_tools.append({"name": name, "ok": True, "seconds": 0.0})
+                    if name not in forced_tools:
+                        forced_tools.append(name)
+                        forced_alts.extend(_alternatives_for(name))
+                    if dup_times >= 2:
+                        dup_abort = True
+                        dup_abort_tool = name
+                        dup_abort_times = executed_times
+                        dup_abort_answer = (
+                            f"任务中止：同一个工具调用（{name}，参数完全相同）已经重复了 "
+                            f"{executed_times} 次且结果不变，再发同样的调用也不会得到新信息。\n\n"
+                            f"上次结果：{_short(summary, 400)}\n\n"
+                            "请告诉我下一步该做什么，或换个问法/补充信息后我再继续。"
+                        )
+                        for rest in normalized[index + 1:]:
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": rest["id"],
+                                    "content": "未执行：本轮已因重复调用中止。",
+                                }
+                            )
                     continue
 
                 self.ctx.images_out = []
@@ -1075,6 +1445,11 @@ class Agent:
                     self._inject_tool_images(name, self.ctx.images_out)
                     self.ctx.images_out = []
 
+                # v67.2 熔断计数：记录/清除这条调用的失败次数
+                _note_result(name, raw_args, ok, result)
+                # v67.4 重复成功调用计数（结果相同才累计）
+                _note_dup(name, raw_args, ok, result)
+
                 # ---- 失败 / 重复调用检测 ----
                 if ok:
                     fail_streak = 0
@@ -1087,11 +1462,73 @@ class Agent:
                     repeat_streak = 1
                     last_signature = signature
 
+            # v67.2：同一条失败调用被拦截两次后还继续重发 → 本轮直接中止
+            if repeat_abort:
+                self._end_reason = "repeated_tool_failure"
+                self.last_answer = abort_answer
+                self.ui.warn(
+                    f"同一条失败调用（{abort_tool}）被反复重发，已自动中止本轮，避免原地打转"
+                )
+                self._log(
+                    {
+                        "type": "turn_aborted_repeat",
+                        "tool": abort_tool,
+                        "failures": abort_failures,
+                        "answer": abort_answer[:600],
+                    }
+                )
+                return abort_answer
+
+            # v67.4：同一条成功调用被"复用"两次后还继续重发 → 本轮中止
+            if dup_abort:
+                self._end_reason = "repeated_duplicate_call"
+                self.last_answer = dup_abort_answer
+                self.ui.warn(
+                    f"同一条调用（{dup_abort_tool}）反复重发且结果不变，已自动中止本轮"
+                )
+                self._log(
+                    {
+                        "type": "turn_aborted_duplicate",
+                        "tool": dup_abort_tool,
+                        "executed_times": dup_abort_times,
+                        "answer": dup_abort_answer[:600],
+                    }
+                )
+                return dup_abort_answer
+
+            # v67.5：本步有重复调用被拦/被复用 → 下发给模型的"强制指令"（不只停，还要命令换做法）
+            if forced_tools:
+                names = "、".join(dict.fromkeys(forced_tools))
+                alts = "；".join(dict.fromkeys(forced_alts)) or "换参数/换工具/直接回答"
+                self._inject_reminder(
+                    f"[系统强制指令] 上一步有 {len(forced_tools)} 次重复调用被系统拦截或复用：{names}。"
+                    "下一步**禁止**再次发送这些调用（工具名+参数完全相同），必须改用其他做法："
+                    f"{alts}。如果已有信息够用，就直接基于它们继续/回答；"
+                    "再原样重发会被系统直接中止本轮。"
+                )
+
+            # v67.7：目录遍历次数超限且继续重发 → 中止本轮
+            if traversal_abort:
+                self._end_reason = "too_many_traversal_calls"
+                self.last_answer = traversal_abort_answer
+                self.ui.warn(
+                    f"本轮目录/检索调用已达 {traversal_count} 次，已自动中止逐层遍历"
+                )
+                self._log(
+                    {
+                        "type": "turn_aborted_traversal",
+                        "calls": traversal_count,
+                        "answer": traversal_abort_answer[:600],
+                    }
+                )
+                return traversal_abort_answer
+
             if step - last_reminder_step >= 2:
                 if fail_streak >= 2:
                     self._inject_reminder(
                         "你已经连续多次工具调用失败。不要再用同样的方式重试："
                         "先分析错误原因，换参数/换路径/换思路；如果没有可行方案，直接向用户说明并询问。"
+                        "（注意：同一个工具+完全相同的参数再失败，系统会直接拦截并中止本轮。）"
                     )
                     fail_streak = 0
                     last_reminder_step = step
@@ -1126,6 +1563,7 @@ class Agent:
                                 + CHUNK_WRITE_HINT
                                 + "。请重新发起调用：write_file 写首块，"
                                 "后续用 append_file 追加，每块 ≤2000 字。"
+                                + MULTI_WRITE_HINT
                             ),
                         }
                     )
@@ -1136,6 +1574,7 @@ class Agent:
                     self._inject_reminder(
                         "上一次输出在长度上限处被截断，工具参数或内容可能不完整。"
                         "请确认后重新输出完整参数；长文档分块写（每块 ≤2000 字）。"
+                        + MULTI_WRITE_HINT
                     )
 
             self.save_state()
@@ -1309,7 +1748,8 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
         ok, output = execute_tool(self.ctx, name, args)
-        if _snap_id:
+        # v67.3 提速：append_file 的"本次改动"就是追加内容，无需再对整个文件做 diff
+        if _snap_id and name != "append_file":
             try:
                 from .undo import diff_after
 

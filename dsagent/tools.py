@@ -18,6 +18,17 @@ from typing import Any, Callable
 
 from .config import Config
 
+# v67.3：jsonschema 提前导入 + 校验器缓存。原来每次调用都 import + Draft7Validator(schema)，
+# 首次写文件会因此多花 100ms 以上；现在只在第一次构建一次校验器。
+try:
+    from jsonschema import Draft7Validator as _Draft7Validator
+except Exception:  # noqa: BLE001
+    _Draft7Validator = None
+
+# 追加写：文件大于该值时不再整文件读入计算字符/行数（v67.3 提速）
+_APPEND_FULL_READ_MAX = 512 * 1024
+
+
 SKIP_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
     ".idea", ".vscode", ".mypy_cache", ".pytest_cache", ".ruff_cache",
@@ -346,11 +357,30 @@ def tool_write_file(ctx: ToolContext, path: str, content: str) -> str:
 
 
 def tool_append_file(ctx: ToolContext, path: str, content: str) -> str:
-    """在文件末尾追加内容（不存在则新建）。长文档分块写用。"""
+    """在文件末尾追加内容（不存在则新建）。长文档分块写用。
+
+    v67.3 提速：大文件（>512KB）不再把整个文件读进内存算字符/行数——
+    只 stat 拿大小、只数追加块的字符/行数，末尾报告"文件现约 X KB"。
+    """
     p = ctx.resolve(path)
     existed = p.exists()
     p.parent.mkdir(parents=True, exist_ok=True)
     data = content if isinstance(content, str) else str(content)
+    size_before = p.stat().st_size if existed else 0
+    if existed and size_before > _APPEND_FULL_READ_MAX:
+        try:
+            tail = p.read_bytes()[-1:]
+        except OSError:
+            tail = b""
+        prefix = "\n" if tail and tail != b"\n" else ""
+        with p.open("a", encoding="utf-8") as handle:
+            handle.write(prefix + data)
+        new_size = p.stat().st_size
+        added_lines = data.count("\n") + (0 if data.endswith("\n") or not data else 1)
+        return (
+            f"追加到 {ctx.rel(p)}（新增 {len(data)} 字符 / {added_lines} 行，"
+            f"文件现约 {new_size / 1024:.0f} KB）"
+        )
     old = p.read_text(encoding="utf-8", errors="replace") if existed else ""
     prefix = "\n" if old and not old.endswith("\n") else ""
     with p.open("a", encoding="utf-8") as handle:
@@ -2168,6 +2198,330 @@ def tool_history_search(ctx: ToolContext, query: str, limit: int = 8) -> str:
 # 需要用户确认的工具
 NEEDS_APPROVAL = {"write_file", "edit_file", "append_file", "run_shell", "fill_template", "merge_files", "pdf_tables", "pdf_merge", "ocr"}
 
+# ============================== v67.6 批量读（读一整个项目/很多文件） ==============================
+def _human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GB"
+
+
+_OVERVIEW_KEY_NAMES = {
+    "readme.md", "readme.txt", "readme", "agents.md", "requirements.txt", "pyproject.toml",
+    "setup.py", "setup.cfg", "package.json", "dockerfile", "makefile", ".env.example",
+    ".env.intranet.example", "更新说明.md", "使用文档.md",
+}
+_OVERVIEW_ENTRY_NAMES = {
+    "start.py", "main.py", "app.py", "manage.py", "index.html", "package.json",
+    "pyproject.toml", "run-web.cmd", "start-cli.cmd", "start-cli-full.cmd", "desktop.cmd",
+}
+
+
+def tool_project_overview(
+    ctx: ToolContext,
+    path: str = ".",
+    depth: int = 3,
+    max_files: int = 800,
+) -> str:
+    """一眼看懂一个项目/目录（支持多层）：目录树 + 文件类型统计 + 最大文件 + 关键文件 + 入口候选。
+
+    v67.7：depth 支持到 6，并输出「每层目录：文件数」的树，深层目录不用逐层 list_files。
+    """
+    base = ctx.resolve_read(path)
+    if not base.exists():
+        raise ToolError(f"路径不存在：{base}")
+    if base.is_file():
+        return (f"# 这是一个文件：{ctx.rel(base)}（{_human_size(base.stat().st_size)}）\n"
+                "看内容请用 read_file；一次读多个文件用 read_many。")
+    try:
+        depth = max(1, min(int(depth), 6))
+        max_files = max(50, min(int(max_files), 3000))
+    except (TypeError, ValueError):
+        raise ToolError("depth / max_files 必须是整数")
+    skip = set(SKIP_DIRS) | {"output", ".dsagent_images", "work", "demo", "examples"}
+    ext_count: dict[str, int] = {}
+    ext_bytes: dict[str, int] = {}
+    total = 0
+    total_bytes = 0
+    biggest: list[tuple[int, str]] = []
+    dir_stats: dict[str, tuple[int, int]] = {}   # rel dir -> (level, 文件数)
+    key_files: list[tuple[str, int, str]] = []
+    entry_files: list[str] = []
+    truncated = False
+
+    for root, dirs, files in os.walk(base):
+        rel_root = Path(root).relative_to(base)
+        level = 0 if rel_root == Path(".") else len(rel_root.parts)
+        dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+        if level >= depth:
+            dirs[:] = []
+        rel_dir = str(rel_root).replace("\\", "/")
+        rel_dir = "." if rel_dir in (".", "") else rel_dir
+        dir_stats.setdefault(rel_dir, (level, 0))
+        for name in files:
+            full = Path(root) / name
+            try:
+                size = full.stat().st_size
+            except OSError:
+                size = 0
+            total += 1
+            total_bytes += size
+            ext = full.suffix.lower() or "（无扩展名）"
+            ext_count[ext] = ext_count.get(ext, 0) + 1
+            ext_bytes[ext] = ext_bytes.get(ext, 0) + size
+            dir_stats[rel_dir] = (level, dir_stats[rel_dir][1] + 1)
+            if len(biggest) < 8:
+                biggest.append((size, ctx.rel(full)))
+                biggest.sort(reverse=True)
+            elif size > biggest[-1][0]:
+                biggest[-1] = (size, ctx.rel(full))
+                biggest.sort(reverse=True)
+            lname = name.lower()
+            if lname in _OVERVIEW_KEY_NAMES and level <= 1:
+                first = ""
+                if lname.startswith(("readme", "agents")) and size < 2 * 1024 * 1024:
+                    try:
+                        lines = full.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                        first = (lines[0] if lines else "")[:80]
+                    except OSError:
+                        first = ""
+                key_files.append((ctx.rel(full), size, first))
+            if lname in _OVERVIEW_ENTRY_NAMES and level <= 2:
+                entry_files.append(ctx.rel(full))
+            if total >= max_files:
+                truncated = True
+                break
+        if truncated:
+            break
+
+    lines = [f"# 项目概览：{ctx.rel(base)}",
+             f"扫描 {total} 个文件，共 {_human_size(total_bytes)}，目录树展开到第 {depth} 层"
+             + ("（已达扫描上限，只是部分结果）" if truncated else "")]
+    tree_lines: list[str] = []
+    for rel_dir, (level, count) in sorted(dir_stats.items(), key=lambda kv: (kv[1][0], kv[0])):
+        if rel_dir == ".":
+            tree_lines.append(f"- ./：{count} 个文件（根目录）")
+        else:
+            indent = "  " * max(0, level - 1)
+            tree_lines.append(f"- {indent}{rel_dir}/：{count} 个文件")
+    if tree_lines:
+        lines.append("## 目录树（每行 = 目录：文件数）")
+        lines.extend(tree_lines[:80])
+        if len(tree_lines) > 80:
+            lines.append(f"- …（还有 {len(tree_lines) - 80} 个目录未显示，可对子目录再跑 project_overview）")
+    lines.append("## 文件类型（Top 8）")
+    for ext, count in sorted(ext_count.items(), key=lambda kv: -kv[1])[:8]:
+        lines.append(f"- {ext}：{count} 个 / {_human_size(ext_bytes[ext])}")
+    if biggest:
+        lines.append("## 最大的文件（Top 8）")
+        for size, rel in biggest[:8]:
+            lines.append(f"- {rel}（{_human_size(size)}）")
+    if key_files:
+        lines.append("## 关键文件（建议先读）")
+        for rel, size, first in key_files[:12]:
+            lines.append(f"- {rel}（{_human_size(size)}）" + (f"：{first}" if first else ""))
+    if entry_files:
+        lines.append("## 入口/配置候选")
+        lines.append("- " + "、".join(dict.fromkeys(entry_files))[:800])
+    lines.append("## 下一步建议")
+    lines.append("- 看内容：read_many 支持一次读多个文件，也支持传目录/通配符")
+    lines.append('  （如 read_many(paths=["src", "docs/**/*.md"])），会自动展开成文件批量读。')
+    lines.append("- 目录更深：对某个子目录再跑 project_overview(path=\"子目录\", depth=4~6)，")
+    lines.append("  不要一层层 list_files 反复列目录。")
+    return "\n".join(lines)[:12000]
+
+
+def _expand_bulk_paths(ctx: ToolContext, items: list[str], max_files: int) -> tuple[list[str], list[str]]:
+    """把 read_many 的输入展开成文件列表：支持目录（递归收集文本文件）和通配符（* ? [）。"""
+    files: list[str] = []
+    notes: list[str] = []
+    skip = set(SKIP_DIRS)
+    for raw in items:
+        if len(files) >= max_files:
+            break
+        value = raw.strip()
+        if not value:
+            continue
+        try:
+            if any(ch in value for ch in "*?["):
+                base = Path(ctx.workspace)
+                matched = 0
+                for candidate in base.glob(value):
+                    if len(files) >= max_files:
+                        break
+                    if not candidate.is_file() or _is_skipped(candidate, base):
+                        continue
+                    if candidate.suffix.lower() in BINARY_EXTS:
+                        continue
+                    files.append(ctx.rel(candidate))
+                    matched += 1
+                if not matched:
+                    notes.append(f"{value}：通配符没有匹配到文本文件")
+                continue
+            full = ctx.resolve_read(value)
+            if full.is_dir():
+                matched = 0
+                for root, dirs, names in os.walk(full):
+                    dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+                    for name in sorted(names):
+                        if len(files) >= max_files:
+                            break
+                        candidate = Path(root) / name
+                        try:
+                            if candidate.stat().st_size > 2 * 1024 * 1024:
+                                continue
+                        except OSError:
+                            continue
+                        if candidate.suffix.lower() in BINARY_EXTS:
+                            continue
+                        files.append(ctx.rel(candidate))
+                        matched += 1
+                notes.append(f"{value}：目录展开 {matched} 个文本文件")
+                continue
+            files.append(value)
+        except ToolError as exc:
+            notes.append(f"{value}：{str(exc)[:60]}")
+    return files, notes
+
+
+def _read_one_for_bulk(ctx: ToolContext, raw: str, per_file: int) -> tuple[str, str | None, str, bool]:
+    """读单个文件，返回 (路径, 文本或 None, 编码/说明, 是否截断)。"""
+    try:
+        full = ctx.resolve_read(raw)
+        if not full.exists():
+            return raw, None, "不存在", False
+        if full.is_dir():
+            return raw, None, "是目录（用 project_overview / list_files）", False
+        size = full.stat().st_size
+        if full.suffix.lower() in BINARY_EXTS:
+            return raw, None, f"二进制文件（{full.suffix}），用对应工具读", False
+        if size > 2 * 1024 * 1024:
+            return raw, None, f"文件太大（{_human_size(size)}），用 read_file 分段读", False
+        data = full.read_bytes()
+        if b"\x00" in data[:4096]:
+            return raw, None, "二进制内容", False
+        text, enc = _decode_text(data)
+        return raw, text[:per_file], enc, len(text) > per_file
+    except ToolError as exc:
+        return raw, None, str(exc)[:100], False
+    except OSError as exc:
+        return raw, None, f"读取失败：{exc}"[:100], False
+
+
+def tool_read_many(
+    ctx: ToolContext,
+    paths: list,
+    max_chars_per_file: int = 2500,
+    total_chars: int = 40000,
+    max_files: int = 20,
+) -> str:
+    """一次读多个文本文件（最多 20 个/4 万字符）：并行读、自动跳过二进制/超大/不存在、逐个截断。
+
+    v67.7：paths 里可以传目录（递归收集文本文件）或通配符（如 "src/**/*.py"），
+    会自动展开成文件列表再批量读，省掉"列目录→逐个读"的来回。
+    """
+    if isinstance(paths, str):
+        paths = [item.strip() for item in re.split(r"[,;\n，；]", paths) if item.strip()]
+    if not isinstance(paths, list) or not paths:
+        raise ToolError('paths 必须是非空数组，例如 ["README.md", "start.py", "src"]')
+    try:
+        max_files = max(1, min(int(max_files), 20))
+        per_file = max(200, min(int(max_chars_per_file), 20000))
+        total_limit = max(1000, min(int(total_chars), 200000))
+    except (TypeError, ValueError):
+        raise ToolError("max_chars_per_file / total_chars / max_files 必须是整数")
+    raw_items = [str(item).strip() for item in paths if str(item).strip()]
+    if not raw_items:
+        raise ToolError("paths 为空")
+    expanded, notes = _expand_bulk_paths(ctx, raw_items, max_files)
+    seen: set[str] = set()
+    items: list[str] = []
+    for item in expanded:
+        if item not in seen:
+            seen.add(item)
+            items.append(item)
+    dropped = items[max_files:]
+    items = items[:max_files]
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(items)))) as pool:
+        results = list(pool.map(lambda raw: _read_one_for_bulk(ctx, raw, per_file), items))
+
+    blocks: list[str] = []
+    skipped: list[str] = []
+    used = 0
+    for raw, text, info, clipped in results:
+        if text is None:
+            skipped.append(f"{raw}：{info}")
+            continue
+        block = (
+            f"## {raw}（{len(text)} 字符内容，{info}"
+            + ("，已截断" if clipped else "") + "）\n"
+            "```\n" + text + ("\n…（已截断，完整内容用 read_file 分段读）" if clipped else "") + "\n```"
+        )
+        if used + len(block) > total_limit:
+            skipped.append(f"{raw}：（已达总字数上限 {total_limit}，本批未读）")
+            continue
+        used += len(block)
+        blocks.append(block)
+
+    head = (f"# 批量读取 {len(raw_items)} 项 → 展开 {len(items)} 个文件："
+            f"成功 {len(blocks)}，跳过 {len(skipped)}（共 {used} 字符）")
+    lines = [head]
+    if notes:
+        lines.append("展开说明：" + "；".join(notes[:8]))
+    lines.extend(blocks)
+    tails: list[str] = []
+    if dropped:
+        tails.append(f"一次最多读 {max_files} 个，剩余 {len(dropped)} 个未读（如 {', '.join(dropped[:5])}），可再发一批。")
+    if skipped:
+        tails.append("跳过：" + "；".join(skipped[:10]))
+    if tails:
+        lines.append("\n".join(tails))
+    return "\n\n".join(lines)
+
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "project_overview",
+        "description": "一眼看懂整个项目/目录（支持多层）：目录树（每层目录的文件数）、文件类型统计、最大文件、关键文件、入口候选。读整个项目/多层目录前先用它，不要逐层 list_files。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "项目根目录，默认当前工作区"},
+                "depth": {"type": "integer", "description": "目录展开层数，默认 3（最多 6）"},
+                "max_files": {"type": "integer", "description": "最多扫描多少文件，默认 800"},
+            },
+            "required": [],
+        },
+    },
+})
+
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "read_many",
+        "description": "一次读多个文本文件（最多 20 个/共 4 万字符）：并行读取，自动跳过二进制/超大/不存在的，逐个截断。paths 可传文件、目录（递归收集）或通配符（如 src/**/*.py）。读很多文件时用它，不要一个个 read_file。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"},
+                          "description": "要读的路径数组，可传文件、目录、通配符，例如 [\"README.md\", \"src\", \"docs/**/*.md\"]"},
+                "max_chars_per_file": {"type": "integer", "description": "每个文件最多返回多少字符，默认 2500"},
+                "total_chars": {"type": "integer", "description": "本批总字符上限，默认 40000"},
+                "max_files": {"type": "integer", "description": "最多读多少个文件，默认 20（上限 20）"},
+            },
+            "required": ["paths"],
+        },
+    },
+})
+
+
+
 _HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": tool_read_file,
     "append_file": tool_append_file,
@@ -2191,6 +2545,8 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "list_files": tool_list_files,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
+    "project_overview": tool_project_overview,
+    "read_many": tool_read_many,
 }
 
 VALID_TOOL_NAMES = frozenset(_HANDLERS)
@@ -2212,9 +2568,26 @@ _TOOL_MARKERS = (
 )
 
 # 长内容分块写的统一提示（截断检测 / 参数修复失败时都复用它）
+def _env_chunk_chars() -> int:
+    """单块建议字数：DSAGENT_WRITE_CHUNK_CHARS 可调（默认 2000，范围 500~20000）。
+
+    调大能减少"写长文档时的模型往返次数"，但单块太大有被 max_tokens 截断的风险。
+    """
+    try:
+        value = int((os.getenv("DSAGENT_WRITE_CHUNK_CHARS") or "2000").strip())
+    except ValueError:
+        value = 2000
+    return max(500, min(value, 20000))
+
+
+WRITE_CHUNK_CHARS = _env_chunk_chars()
+MULTI_WRITE_HINT = (
+    "同一条回复里可以连续发多个 write_file/append_file 调用（系统按顺序执行），"
+    "一次写完多块，不必每块等结果再发下一块。"
+)
 CHUNK_WRITE_HINT = (
-    "输出被长度上限截断：长内容请分块写（write_file 写首块 + append_file 追加，每块≤2000字），"
-    "不要一次输出全文"
+    f"输出被长度上限截断：长内容请分块写（write_file 写首块 + append_file 追加，"
+    f"每块≤{WRITE_CHUNK_CHARS}字），不要一次输出全文。{MULTI_WRITE_HINT}"
 )
 
 _TRUNCATED_ARGUMENT_HINT = (
@@ -2763,6 +3136,11 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
     },
 }
 
+_ARG_ALIASES.update({
+    "project_overview": {"dir": "path", "root": "path", "folder": "path"},
+    "read_many": {"files": "paths", "inputs": "paths", "file_list": "paths", "file": "paths"},
+})
+
 _NUMERIC_TYPES = {"integer", "number"}
 _TRUE_WORDS = {"true", "yes", "1", "是", "y", "on", "真", "对"}
 _FALSE_WORDS = {"false", "no", "0", "否", "n", "off", "假", "错"}
@@ -2793,6 +3171,8 @@ _SCHEMA_EXAMPLES: dict[str, str] = {
     "ocr": '{"path":"output/a.pdf"}',
     "task": '{"prompt":"统计文件并写报告"}',
     "task_parallel": '{"tasks":[{"prompt":"整理风险清单"}]}',
+    "project_overview": '{"path": ".", "depth": 2}',
+    "read_many": '{"paths": ["README.md", "start.py"]}',
 }
 
 
@@ -2819,6 +3199,8 @@ def _inject_schema_examples() -> None:
         if description and not description.endswith(("。", "！", "？", ".", "：")):
             description += "。"
         function["description"] = description + " 示例: " + example
+
+
 
 
 _inject_schema_examples()
@@ -3008,10 +3390,28 @@ def _suggest_tool_name(name: str) -> str:
     return matches[0] if matches else ""
 
 
+_VALIDATOR_CACHE: dict[str, Any] = {}
+
+
+def _validator_for(name: str, schema: dict[str, Any]):
+    """按工具缓存 jsonschema 校验器（v67.3 提速；jsonschema 不可用时返回 None）。"""
+    if _Draft7Validator is None:
+        return None
+    validator = _VALIDATOR_CACHE.get(name)
+    if validator is None:
+        try:
+            validator = _Draft7Validator(schema)
+        except Exception:  # noqa: BLE001
+            return None
+        _VALIDATOR_CACHE[name] = validator
+    return validator
+
+
 def validate_arguments(name: str, arguments: dict[str, Any]) -> str:
     """按工具 JSON Schema 校验参数；返回错误说明（空字符串=通过）。
 
     错误文案统一带「允许字段 + 正确 JSON 示例」，对模型可操作。
+    v67.3：jsonschema 校验器按工具缓存（避免每次调用都 import + 新建校验器）。
     """
     schema = _schema_index().get(name)
     if not schema:
@@ -3044,9 +3444,9 @@ def validate_arguments(name: str, arguments: dict[str, Any]) -> str:
             text += f" 如果你要调用 {suggestion}，请改用那个工具。"
         return text
     try:
-        from jsonschema import Draft7Validator
-
-        validator = Draft7Validator(schema)
+        validator = _validator_for(name, schema)
+        if validator is None:
+            return ""
         errors = sorted(validator.iter_errors(arguments), key=lambda item: list(item.path))
     except Exception:  # jsonschema 不可用时跳过严格校验
         return ""

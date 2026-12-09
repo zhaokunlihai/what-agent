@@ -49,7 +49,7 @@ def main() -> int:
     if node:
         script = pathlib.Path(tempfile.gettempdir()) / "dsagent_webapp_check.js"
         script.write_text(js, encoding="utf-8")
-        proc = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+        proc = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         check("node --check 通过（无语法错误）", proc.returncode == 0,
               (proc.stderr or "")[:200].replace("\n", " "))
         if proc.returncode != 0:

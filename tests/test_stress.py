@@ -110,7 +110,7 @@ def main() -> int:
         "print('OK', c.max_steps, c.max_tokens, c.auto_continue, c.auto_advance,"
         " c.max_tool_output, c.read_chunk_lines, c.compact_keep, c.temperature)" % (ROOT, tmp)
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=bad_env)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace", env=bad_env)
     check("非法 env 不崩溃且回落到默认值", proc.returncode == 0 and "OK 60 8192 3 0 20000 300 2 0.3" in proc.stdout,
           (proc.stdout or proc.stderr)[-160:].replace("\n", " "))
 
@@ -122,7 +122,7 @@ def main() -> int:
         "from dsagent.config import load_config; c=load_config(workspace=r'%s');"
         "print('OK', c.max_steps, c.temperature)" % (ROOT, tmp)
     )
-    proc2 = subprocess.run([sys.executable, "-c", code2], capture_output=True, text=True, env=good_env)
+    proc2 = subprocess.run([sys.executable, "-c", code2], capture_output=True, text=True, encoding="utf-8", errors="replace", env=good_env)
     check("合法 env 仍生效", proc2.returncode == 0 and "OK 25 0.7" in proc2.stdout,
           (proc2.stdout or proc2.stderr)[-120:].replace("\n", " "))
 

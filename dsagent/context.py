@@ -239,10 +239,12 @@ def _compute_workspace_snapshot(cfg: Config) -> str:
             branch = subprocess.run(
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
                 cwd=ws, capture_output=True, text=True, timeout=3,
+                encoding="utf-8", errors="replace",
             ).stdout.strip()
             status = subprocess.run(
                 ["git", "status", "--short"],
                 cwd=ws, capture_output=True, text=True, timeout=3,
+                encoding="utf-8", errors="replace",
             ).stdout
             dirty = len([line for line in status.splitlines() if line.strip()])
             lines.append(f"Git：分支 {branch or '?'}，{dirty} 个未提交改动")
