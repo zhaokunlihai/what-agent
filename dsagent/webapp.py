@@ -56,6 +56,32 @@ from .webui import INDEX_HTML as WEB_INDEX_HTML
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# v67.9：客户端传上来的文件名/扩展名一律过滤，防止路径穿越和超长文件名
+_MAX_NAME_CHARS = 80
+
+
+def _safe_name(raw, default: str = "file", limit: int = _MAX_NAME_CHARS) -> str:
+    text = "".join(ch for ch in str(raw or "") if ch.isalnum() or ch in "._- ")
+    text = text.strip(" .")
+    if not text or set(text) <= {"."}:
+        text = default
+    return text[:limit]
+
+
+def _safe_ext(raw, default: str = "txt") -> str:
+    ext = "".join(ch for ch in str(raw or "") if ch.isalnum())[:10].lower()
+    return ext or default
+
+
+def _unique_path(folder: Path, stem: str, ext: str) -> Path:
+    """时间戳 + 文件名；同名同秒自动加随机后缀，避免覆盖已有文件。"""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    suffix = f".{ext}" if ext else ""
+    target = folder / f"{stamp}-{stem}{suffix}"
+    if target.exists():
+        target = folder / f"{stamp}-{stem}-{os.urandom(2).hex()}{suffix}"
+    return target
+
 
 # ---------------------------------------------------------------- Web UI 桥接
 class WebUI(UI):
@@ -347,7 +373,34 @@ class TabState:
                         fh.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
                 except OSError:
                     pass
+                if self._event_counter % 200 == 0:
+                    self._rotate_events_file()
         return item
+
+    def _rotate_events_file(self) -> None:
+        """事件文件超过 2MB 时只保留最近 1000 条（否则长期使用会无限增长、启动全量读）。"""
+        if self.events_path is None:
+            return
+        try:
+            if self.events_path.stat().st_size < 2 * 1024 * 1024:
+                return
+        except OSError:
+            return
+        keep = self.events[-1000:]
+        tmp = self.events_path.with_suffix(".tmp")
+        try:
+            tmp.write_text(
+                "".join(
+                    json.dumps(entry, ensure_ascii=False, default=str) + "\n" for entry in keep
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.events_path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _tab_key(raw: str) -> str:
@@ -1101,14 +1154,17 @@ async def api_upload(request: Request) -> JSONResponse:
     limit_mb = int(getattr(state.cfg, "max_upload_mb", 100))
     if len(raw) > limit_mb * 1024 * 1024:
         return JSONResponse({"ok": False, "error": f"文件超过 {limit_mb}MB 上限"}, status_code=400)
-    safe = "".join(ch for ch in name if ch.isalnum() or ch in "._- ") or "upload.bin"
+    safe = _safe_name(name, "upload.bin")
     target_dir = state.cfg.workspace / "output" / "uploads"
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}"
+    target = _unique_path(target_dir, safe, "")
     try:
         target.write_bytes(raw)
     except OSError as exc:
-        return JSONResponse({"ok": False, "error": f"保存失败：{exc}"}, status_code=500)
+        return JSONResponse(
+            {"ok": False, "error": f"保存失败（文件名不合法或路径过长）：{exc}"},
+            status_code=400,
+        )
     return JSONResponse({
         "ok": True, "name": safe, "path": str(target.relative_to(state.cfg.workspace)),
         "size": len(raw),
@@ -1873,13 +1929,12 @@ async def api_save_text(request: Request) -> JSONResponse:
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
-    name = str(body.get("name") or "saved").strip()
     content = str(body.get("content") or "")
-    ext = str(body.get("ext") or "txt").strip().lstrip(".") or "txt"
-    safe = "".join(ch for ch in name if ch.isalnum() or ch in "._- ") or "saved"
+    safe = _safe_name(body.get("name"), "saved")
+    ext = _safe_ext(body.get("ext"), "txt")
     folder = state.cfg.workspace / "output" / "files"
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}.{ext}"
+    target = _unique_path(folder, safe, ext)
     try:
         target.write_text(content, encoding="utf-8")
     except OSError as exc:
@@ -1894,13 +1949,12 @@ async def api_save_table(request: Request) -> JSONResponse:
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
     rows = body.get("rows") or []
-    name = str(body.get("name") or "table").strip()
     if not isinstance(rows, list) or not rows:
         return JSONResponse({"ok": False, "error": "没有表格数据"}, status_code=400)
-    safe = "".join(ch for ch in name if ch.isalnum() or ch in "._- ") or "table"
+    safe = _safe_name(body.get("name"), "table")
     folder = state.cfg.workspace / "output" / "files"
     folder.mkdir(parents=True, exist_ok=True)
-    base = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}"
+    base = _unique_path(folder, safe, "")
     csv_path = base.with_suffix(".csv")
     try:
         import csv

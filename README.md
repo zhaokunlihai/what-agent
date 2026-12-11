@@ -866,6 +866,7 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 | Qwen3 默认关 thinking | 未显式配置时 False，显式配置优先 |
 
 - **写文件提速（v67.3）**：追加写大文件不再全量读取（14MB 文件 55ms→11ms）；写前预览/写后 diff 大文件直接给摘要（119ms→0.3ms）；同一条回复可连续发多个 append_file，写长文档一次往返写完多块；`DSAGENT_WRITE_CHUNK_CHARS` 可调单块字数。
+- **主动挖 bug（v67.9）**：修掉 `save/text` 扩展名路径穿越、`upload` 超长文件名 500与同秒覆盖、标签页事件文件无限增长 3 个问题；新增对抗性回归测试 45 条断言。
 - **统一 UTF-8（v67.8）**：源码/配置/脚本/文档全部 UTF-8（0 个 GBK 文件），`.cmd` 用 UTF-8 + `chcp 65001`，入口脚本强制 stdout/stderr UTF-8；`tests/test_encoding_utf8.py` 锁定。
 - **多层目录（v67.7）**：`project_overview` 支持 depth 到 6（目录树+每目录文件数）；`read_many` 支持传目录/通配符自动展开；单轮目录检索超 15 次会拦截并要求改用概览/批量读。
 - **批量读（v67.6）**：`project_overview` 一次看懂整个项目（目录/类型统计/关键文件/入口），`read_many` 一次并行读多个文件（最多 20 个/4 万字符，自动跳过二进制/超大/不存在）；用户说"读整个项目/很多文件"时首轮自动放开，实测 3 次模型调用完成。
