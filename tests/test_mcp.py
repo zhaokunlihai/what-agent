@@ -13,7 +13,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.mcp_client import MCPManager  # noqa: E402
+from what.mcp_client import MCPManager  # noqa: E402
 
 PASS = 0
 FAIL = 0

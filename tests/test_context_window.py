@@ -18,11 +18,11 @@ import openai
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.history import repair_tool_pairs  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.history import repair_tool_pairs  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -92,7 +92,7 @@ def env_config(env: dict) -> dict:
     full["DEEPSEEK_API_KEY"] = "test-key"
     code = (
         "import sys, json; sys.path.insert(0, r'%s');"
-        "from dsagent.config import load_config;"
+        "from what.config import load_config;"
         "c=load_config(workspace=r'%s');"
         "print(json.dumps({'window': c.context_window, 'compact_at': c.compact_at}))"
         % (ROOT, tempfile.gettempdir())

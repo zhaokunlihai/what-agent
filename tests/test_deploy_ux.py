@@ -15,8 +15,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import dsagent.config as config_mod  # noqa: E402
-import dsagent.webapp as webapp  # noqa: E402
+import what.config as config_mod  # noqa: E402
+import what.webapp as webapp  # noqa: E402
 
 PASS = 0
 FAIL = 0

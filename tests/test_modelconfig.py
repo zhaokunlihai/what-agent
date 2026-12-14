@@ -17,8 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import is_intranet_url  # noqa: E402
-from dsagent.modelconfig import (  # noqa: E402
+from what.config import is_intranet_url  # noqa: E402
+from what.modelconfig import (  # noqa: E402
     apply_model_config,
     list_models,
     mask_key,

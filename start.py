@@ -38,12 +38,12 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 os.environ.setdefault("PYTHONUTF8", "1")
 
 MODES = {
-    "web": "dsagent.webapp",
-    "ui": "dsagent.webapp",
-    "model": "dsagent.modelconfig",
-    "modelconfig": "dsagent.modelconfig",
-    "check": "dsagent.selfcheck",
-    "selfcheck": "dsagent.selfcheck",
+    "web": "what.webapp",
+    "ui": "what.webapp",
+    "model": "what.modelconfig",
+    "modelconfig": "what.modelconfig",
+    "check": "what.selfcheck",
+    "selfcheck": "what.selfcheck",
     "cli": "dsagent",
 }
 

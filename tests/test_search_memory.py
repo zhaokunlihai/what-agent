@@ -13,15 +13,15 @@ from datetime import datetime
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.context import (  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.context import (  # noqa: E402
     MAX_MEMORY_CHARS,
     MEMORY_ARCHIVE,
     compact_memory,
     memory_path,
 )
-from dsagent.tools import ToolContext, execute_tool  # noqa: E402
+from what.tools import ToolContext, execute_tool  # noqa: E402
 
 PASS = 0
 FAIL = 0

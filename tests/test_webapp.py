@@ -19,7 +19,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.webapp import INDEX_HTML  # noqa: E402
+from what.webapp import INDEX_HTML  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -62,7 +62,7 @@ def main() -> int:
         check("环境无 node，退化为裸换行检查", not bad, str(bad[:3]))
 
     print("\n== 3. API 路由函数存在 ==")
-    from dsagent import webapp
+    from what import webapp
 
     for name in ("index", "api_chat", "api_info", "api_reset", "api_model_apply"):
         check(f"路由函数 {name}", hasattr(webapp, name))

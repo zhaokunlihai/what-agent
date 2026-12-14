@@ -26,7 +26,7 @@ TEXT_EXTS = {".py", ".md", ".txt", ".json", ".jsonl", ".cmd", ".bat", ".ps1", ".
              ".cfg", ".yaml", ".yml", ".toml", ".csv", ".example"}
 SKIP_DIRS = {".venv", "venv", "output", ".sessions", "work", "__pycache__", ".git",
              "stage", "dist", "build", "node_modules", "demo", "examples", "测试",
-             ".dsagent_images"}
+             ".what_images"}
 ENTRY_SCRIPTS = ["start.py", "verify_update.py", "sync_github.py", "install_offline.py",
                  "check_ocr.py", "tests/run_all.py"]
 

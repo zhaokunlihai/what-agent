@@ -9,8 +9,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import Config  # noqa: E402
-from dsagent.skills import (  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.skills import (  # noqa: E402
     BUILTIN_SKILLS_DIR,
     discover_skills,
     load_body,
@@ -18,7 +18,7 @@ from dsagent.skills import (  # noqa: E402
     render_catalog,
     render_skill_for_model,
 )
-from dsagent.tools import ToolContext, execute_tool  # noqa: E402
+from what.tools import ToolContext, execute_tool  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -94,8 +94,8 @@ def main() -> int:
     check("不存在的技能有提示", (not ok) and ("可用技能" in out or "要找" in out), out[:80])
 
     print("\n== 6. 注入系统提示 ==")
-    from dsagent.loop import Agent
-    from dsagent.ui import UI
+    from what.loop import Agent
+    from what.ui import UI
 
     cfg2 = Config(workspace=workspace, api_key="test", auto_approve=True, compact_enabled=False)
     (workspace / ".sessions").mkdir(exist_ok=True)

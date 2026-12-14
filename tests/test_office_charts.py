@@ -12,8 +12,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import Config  # noqa: E402
-from dsagent.tools import (  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.tools import (  # noqa: E402
     ToolContext,
     _chart_xml_to_markdown,
     execute_tool,

@@ -34,25 +34,25 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import config as config_mod  # noqa: E402
-from dsagent import context as context_mod  # noqa: E402
-from dsagent.config import (  # noqa: E402
+from what import config as config_mod  # noqa: E402
+from what import context as context_mod  # noqa: E402
+from what.config import (  # noqa: E402
     Config,
     default_thinking_for_model,
     load_config,
 )
-from dsagent.context import (  # noqa: E402
+from what.context import (  # noqa: E402
     invalidate_workspace_snapshot,
     reset_snapshot_cache,
     snapshot_cache_stats,
     workspace_snapshot,
 )
-from dsagent.prompt import (  # noqa: E402
+from what.prompt import (  # noqa: E402
     build_prompt_parts,
     build_system_prompt,
     static_prefix,
 )
-from dsagent.speed import (  # noqa: E402
+from what.speed import (  # noqa: E402
     CORE_TOOL_NAMES,
     cache_stats,
     cached_static_prompt,

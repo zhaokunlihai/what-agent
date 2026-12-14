@@ -11,7 +11,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.compact import (  # noqa: E402
+from what.compact import (  # noqa: E402
     compact_messages,
     estimate_tokens,
     prune_tool_results,

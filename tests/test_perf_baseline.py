@@ -12,7 +12,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PROJECT = ROOT if (ROOT / "dsagent").is_dir() else ROOT / "deepseek_agent"
+PROJECT = ROOT if (ROOT / "what").is_dir() else ROOT
 sys.path.insert(0, str(PROJECT))
 
 PASS = 0
@@ -36,22 +36,22 @@ def timed(func):
 
 
 def main() -> int:
-    from dsagent.compact import estimate_tokens
-    from dsagent.config import Config
-    from dsagent.tools import ToolContext, execute_tool
+    from what.compact import estimate_tokens
+    from what.config import Config
+    from what.tools import ToolContext, execute_tool
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_perf_"))
     ctx = ToolContext(Config(workspace=tmp, api_key="test", allow_outside=True))
 
     print("\n== 1. 启动导入时间 ==")
-    code = "import time; t=time.time(); import dsagent; print(round(time.time()-t, 3))"
+    code = "import time; t=time.time(); import what; print(round(time.time()-t, 3))"
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           cwd=str(PROJECT), timeout=60)
     try:
         import_time = float(proc.stdout.strip())
     except ValueError:
         import_time = 99.0
-    check("import dsagent < 5s", import_time < 5.0, f"{import_time}s")
+    check("import what < 5s", import_time < 5.0, f"{import_time}s")
 
     print("\n== 2. 大文件读取 ==")
     big_text = tmp / "big_text.txt"

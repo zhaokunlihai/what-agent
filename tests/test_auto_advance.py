@@ -13,11 +13,11 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.tools import ToolContext, execute_tool  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.tools import ToolContext, execute_tool  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -151,7 +151,7 @@ def main() -> int:
     check("cmd → command 别名生效", ok, out[:40])
 
     print("\n== 6. ck_query 已移除 ==")
-    from dsagent.tools import VALID_TOOL_NAMES
+    from what.tools import VALID_TOOL_NAMES
 
     check("工具里没有 ck_query", "ck_query" not in VALID_TOOL_NAMES)
     ok, out = execute_tool(ctx, "ck_query", {"sql": "SELECT 1"})

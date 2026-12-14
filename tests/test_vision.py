@@ -8,8 +8,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import Config
-from dsagent.tools import ToolContext, ToolError, tool_read_image, tool_read_pdf
+from what.config import Config
+from what.tools import ToolContext, ToolError, tool_read_image, tool_read_pdf
 
 PASS = 0
 FAIL = 0

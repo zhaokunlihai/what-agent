@@ -42,7 +42,7 @@ if errorlevel 1 (
 if errorlevel 1 goto :fail
 
 echo [4/4] Self check ...
-".venv\Scripts\python.exe" -m dsagent.selfcheck
+".venv\Scripts\python.exe" -m what.selfcheck
 if errorlevel 1 (
   echo [!] Self check reported required items failed, see messages above
 ) else (

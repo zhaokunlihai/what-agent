@@ -42,8 +42,6 @@ python start.py         # 最保守：只在项目目录内，写操作需要确
 
 ```cmd
 run-web.cmd      :: 然后浏览器打开 http://127.0.0.1:8765
-DSAGENT-Desktop.exe  :: v67：双击开桌面窗口（功能=网页全部；无需命令行）
-desktop.cmd      :: 同上（cmd 版入口，等价 exe）
 ```
 
 或者用**单文件入口**（不依赖批处理，最稳）：
@@ -307,7 +305,7 @@ start-cli.cmd "读 demo/研报.pdf 前 5 页，把里面的观点和涉及的股
 | OCR（RapidOCR/Tesseract） | ⚠️ 能出字但丢了结构 | ✅ | onnxruntime + 模型 | 中 |
 | **渲染成图给多模态模型（本方案）** | ✅ 保留结构 | ✅ | 无（模型本身多模态） | 按图片算 token |
 
-> 图片缓存落在工作目录下的 `.dsagent_images/`，已 gitignore。
+> 图片缓存落在工作目录下的 `.what_images/`，已 gitignore。
 
 ### 5）会话恢复
 
@@ -440,7 +438,7 @@ start-cli.cmd --skill pdf-opinion-extract "把 demo/研报.pdf 抽取成结构�
 
 ```
 deepseek_agent/
-├─ dsagent/
+├─ what/
 │  ├─ __main__.py   入口：参数、REPL、图片准备、MCP 生命周期、会话恢复
 │  ├─ config.py     .env / 环境变量 / CLI 三级配置
 │  ├─ prompt.py     系统提示词（含 MCP / 子 agent / 图片说明）
@@ -710,9 +708,9 @@ DEEPSEEK_MODEL=qwen3:14b
 
 ```powershell
 :: 任务文件：.jsonl / .csv / .txt / 目录（目录=每个文件一条"处理文件"任务）
-python -m dsagent --batch tasks.jsonl --batch-out output/batch1 -y
+python -m what --batch tasks.jsonl --batch-out output/batch1 -y
 :: 中断后重跑同一条命令即可：已成功的自动跳过，失败的自动重试
-python -m dsagent --batch tasks.jsonl --batch-out output/batch1 -y
+python -m what --batch tasks.jsonl --batch-out output/batch1 -y
 ```
 
 - 结果：`output/batch1/results.jsonl`（每条含 steps / tool_calls / end_reason / 耗时 / 错误）
@@ -722,7 +720,7 @@ python -m dsagent --batch tasks.jsonl --batch-out output/batch1 -y
 ### 真实模型压测
 
 ```powershell
-python -m dsagent --stress --stress-out output/stress-20261127 -y
+python -m what --stress --stress-out output/stress-20261127 -y
 ```
 
 自动准备测试素材（大 py、pdf、xlsx、待改文件等）并跑 8 个固定任务，产出：
@@ -734,7 +732,7 @@ python -m dsagent --stress --stress-out output/stress-20261127 -y
 ## 八点七、图片理解（真实模型实测）
 
 ```powershell
-python -m dsagent "这张图里写了什么字？只回答文字内容。" -i 截图.png -y
+python -m what "这张图里写了什么字？只回答文字内容。" -i 截图.png -y
 ```
 
 实测（DeepSeek-V4.1-Flash）：生成一张写有 `HELLO DSAGENT 2026` 的图片，模型正确识别并主动说明「图片右侧被裁掉」——图片输入链路（编码/注入/多模态）正常。
@@ -847,13 +845,6 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 - 修「点不动」：下拉框选中即应用并保持选中；参数写入 `output/model-presets.json`（active）+ `.env`；刷新/重启保持；顶栏显示当前预设、思考按钮同步；新增「存为预设」；
 - 用本机 Edge 真浏览器 E2E 验证（选中→刷新→仍保持→服务端参数真变）。
 
-### 4. pywebview 桌面壳（双击即用）
-
-- **`DSAGENT-Desktop.exe`** 双击打开独立窗口（WebView2），加载同一个 Web 控制台，**功能与浏览器完全一致**；
-- exe 是启动器：自动找项目里的 Python（`.venv`/`python312`/`py -3.12`）再起桌面壳，找不到会弹窗+写日志；`--smoke` 无界面自检；
-- 自动探测/拉起后端（只关自己启动的）、WebView2 缺失自动降级浏览器；
-- `desktop.cmd` 是等价的 cmd 入口；`docs/desktop-shell.md` 含 PyInstaller 重打包指引与坑。
-
 ### 5. 提速项（除「8B/27B 模型分流」外全做）
 
 | 项 | 实测 |
@@ -866,6 +857,7 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 | Qwen3 默认关 thinking | 未显式配置时 False，显式配置优先 |
 
 - **写文件提速（v67.3）**：追加写大文件不再全量读取（14MB 文件 55ms→11ms）；写前预览/写后 diff 大文件直接给摘要（119ms→0.3ms）；同一条回复可连续发多个 append_file，写长文档一次往返写完多块；`DSAGENT_WRITE_CHUNK_CHARS` 可调单块字数。
+- **PG 存储实验（v67.10，可选）**：`DSAGENT_STORAGE=pg` + `DSAGENT_PG_DSN` 可把会话/流水切到 PostgreSQL（默认仍是文件后端）；实测列表快 16.7 倍、搜索快 4 倍、并发写快 5.7 倍，大会话读取文件后端更快；报告见 `PG-文件存储-对比报告.md`。
 - **主动挖 bug（v67.9）**：修掉 `save/text` 扩展名路径穿越、`upload` 超长文件名 500与同秒覆盖、标签页事件文件无限增长 3 个问题；新增对抗性回归测试 45 条断言。
 - **统一 UTF-8（v67.8）**：源码/配置/脚本/文档全部 UTF-8（0 个 GBK 文件），`.cmd` 用 UTF-8 + `chcp 65001`，入口脚本强制 stdout/stderr UTF-8；`tests/test_encoding_utf8.py` 锁定。
 - **多层目录（v67.7）**：`project_overview` 支持 depth 到 6（目录树+每目录文件数）；`read_many` 支持传目录/通配符自动展开；单轮目录检索超 15 次会拦截并要求改用概览/批量读。
@@ -905,4 +897,3 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 
 **Q: 恢复会话后为什么模型看不到之前的图片？**
 历史消息里的图片 base64 不落盘（否则状态文件会很大），恢复时变成"[历史消息中的图片已省略]"。需要模型重新看图就再 `-i` 附一次。
-

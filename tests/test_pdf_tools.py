@@ -10,8 +10,8 @@ sys.path.insert(0, str(ROOT))
 
 import fitz
 
-from dsagent.config import Config
-from dsagent.tools import ToolContext, ToolError, tool_pdf_merge, tool_pdf_tables
+from what.config import Config
+from what.tools import ToolContext, ToolError, tool_pdf_merge, tool_pdf_tables
 
 PASS = 0
 FAIL = 0

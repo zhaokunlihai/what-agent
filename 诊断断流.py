@@ -118,7 +118,7 @@ def main() -> int:
     log("\n[4] 结论建议")
     log("  - 如果普通对话就断：检查浏览器网络/代理是否缓冲或超时，试直连 IP:端口（绕过 nginx/网关）")
     log("  - 如果长任务断但短对话正常：代理 read timeout 太短，需 proxy_read_timeout 300s、proxy_buffering off")
-    log("  - 如果心跳为 0：中间设备没有透传，或安装的不是 v65（检查 dsagent/webapp.py 是否含 retry: 3000）")
+    log("  - 如果心跳为 0：中间设备没有透传，或安装的不是 v65（检查 what/webapp.py 是否含 retry: 3000）")
     log("  - 如果事件回放为空：检查 output/tab-events 目录是否可写")
     LOG.parent.mkdir(parents=True, exist_ok=True)
     LOG.write_text("\n".join(LINES), encoding="utf-8")

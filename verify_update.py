@@ -1,4 +1,4 @@
-"""验证 dsagent 更新包是否生效（覆盖后运行一次）。
+"""验证 what 更新包是否生效（覆盖后运行一次）。
 
 用法：python verify_update.py
 """
@@ -29,18 +29,18 @@ for _stream in (sys.stdout, sys.stderr):
 def main() -> int:
     failed = 0
     print("=" * 56)
-    print(f"dsagent 更新验证（{VERSION_LABEL}）")
+    print(f"what 更新验证（{VERSION_LABEL}）")
     print("=" * 56)
 
     try:
-        from dsagent import sessions as sess
-        from dsagent.audit import AuditLog
-        from dsagent.config import Config
-        from dsagent.context import compact_memory, memory_path
-        from dsagent.history import repair_tool_pairs
-        from dsagent.llm import LLM, LLMStreamError, STREAM_INTERRUPTS
-        from dsagent.loop import Agent
-        from dsagent.tools import (
+        from what import sessions as sess
+        from what.audit import AuditLog
+        from what.config import Config
+        from what.context import compact_memory, memory_path
+        from what.history import repair_tool_pairs
+        from what.llm import LLM, LLMStreamError, STREAM_INTERRUPTS
+        from what.loop import Agent
+        from what.tools import (
             TOOL_SCHEMAS,
             VALID_TOOL_NAMES,
             ToolContext,
@@ -49,29 +49,22 @@ def main() -> int:
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[x] 导入失败：{type(exc).__name__}: {exc}")
-        print("    dsagent/ 覆盖不完整，请重新解压更新包。")
+        print("    what/ 覆盖不完整，请重新解压更新包。")
         return 1
 
     # ---- v67 特征探针：确认覆盖的确实是 v67 代码（不是 v64/v66） ----
     v67_missing: list[str] = []
     try:
-        from dsagent import speed as _speed
+        from what import speed as _speed
 
         if not hasattr(_speed, "trim_old_tool_outputs"):
-            v67_missing.append("dsagent.speed.trim_old_tool_outputs")
+            v67_missing.append("what.speed.trim_old_tool_outputs")
     except Exception:  # noqa: BLE001
-        v67_missing.append("dsagent/speed.py（新增模块）")
+        v67_missing.append("what/speed.py（新增模块）")
     try:
-        from dsagent import desktop as _desktop  # noqa: F401
-
-        if not hasattr(_desktop, "main"):
-            v67_missing.append("dsagent.desktop.main")
-    except Exception:  # noqa: BLE001
-        v67_missing.append("dsagent/desktop.py（桌面壳）")
-    try:
-        from dsagent import prompt as _prompt
-        from dsagent import context as _context
-        from dsagent import loop as _loop
+        from what import prompt as _prompt
+        from what import context as _context
+        from what import loop as _loop
 
         if not hasattr(_prompt, "build_prompt_parts"):
             v67_missing.append("prompt.build_prompt_parts（前缀稳定化）")
@@ -82,7 +75,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         v67_missing.append("prompt/context/loop 提速接线")
     try:
-        from dsagent import webapp as _webapp
+        from what import webapp as _webapp
 
         if not hasattr(_webapp, "transport_mode"):
             v67_missing.append("webapp.transport_mode（传输开关）")
@@ -92,15 +85,9 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         v67_missing.append("webapp 传输/WS 端点")
     for rel in ("tests/test_param_repair.py", "tests/test_ws_transport.py",
-                "tests/data/param-replay-v67.jsonl", "desktop.cmd"):
+                "tests/data/param-replay-v67.jsonl"):
         if not (ROOT / rel).is_file():
             v67_missing.append(rel)
-    requirements = ""
-    req_path = ROOT / "requirements.txt"
-    if req_path.is_file():
-        requirements = req_path.read_text(encoding="utf-8", errors="replace")
-    if "pywebview" not in requirements:
-        v67_missing.append("requirements.txt 缺 pywebview")
     print(f"[{'ok' if not v67_missing else 'x'}] v67 特征探针："
           f"{'全部存在（确认是 v67 代码）' if not v67_missing else '缺少 → ' + '、'.join(v67_missing)}")
     failed += 0 if not v67_missing else 1
@@ -115,7 +102,7 @@ def main() -> int:
     print(f"[{'ok' if ck_gone else 'x'}] ck_query 已移除：{ck_gone}")
     failed += 0 if ck_gone else 1
 
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_verify_"))
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="what_verify_"))
     sess.set_sessions_dir(tmp / ".sessions")
 
     # 1) 审计日志：记录 + 脱敏 + 关闭
@@ -156,7 +143,7 @@ def main() -> int:
     failed += 0 if memory_ok else 1
 
     # 4) PDF 表格 / Office 图表
-    pdf_module = __import__("dsagent.pdf", fromlist=["extract_pdf"])
+    pdf_module = __import__("what.pdf", fromlist=["extract_pdf"])
     pdf_ok = hasattr(pdf_module, "_tables_markdown")
     print(f"[{'ok' if pdf_ok else 'x'}] PDF 表格识别：{pdf_ok}")
     failed += 0 if pdf_ok else 1
@@ -232,7 +219,7 @@ def main() -> int:
     import subprocess as _subprocess
     import tempfile as _tempfile
 
-    from dsagent.webui import INDEX_HTML as _WEB_HTML
+    from what.webui import INDEX_HTML as _WEB_HTML
     web_ok = "功能面板" in _WEB_HTML and "批量" in _WEB_HTML and "会话" in _WEB_HTML
     try:
         _js = _re.search(r"<script>(.*?)</script>", _WEB_HTML, _re.S).group(1)
@@ -247,7 +234,7 @@ def main() -> int:
     print(f"[{'ok' if web_ok else 'x'}] Web 页面 v2 + 内联 JS 语法：{web_ok}")
     failed += 0 if web_ok else 1
 
-    from dsagent.webapp import app as _webapp
+    from what.webapp import app as _webapp
     _paths = {getattr(route, "path", "") for route in _webapp.routes}
     _need = {" /api/sessions", "/api/search", "/api/stats", "/api/compact", "/api/memory",
              "/api/memory/clean", "/api/skills", "/api/audit", "/api/batch",

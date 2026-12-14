@@ -53,7 +53,7 @@ def main() -> int:
     print("dsagent 离线依赖安装")
     print("=" * 60)
 
-    # v67：主 wheel 包 + 增量 wheel 包（WebSocket/pywebview 桌面壳）都支持。
+    # v67：主 wheel 包 + 增量 wheel 包（WebSocket 通道）都支持。
     # 用户可只解压 v67 更新包（里面自带 offline-wheels-addon/），不必重新下载 256MB 主包。
     wheel_dirs = [
         path for path in (

@@ -27,9 +27,9 @@ echo ============================================================
 echo.
 
 if /i "%PYTHON_EXE%"=="py -3.12" (
-  py -3.12 -m dsagent.webapp
+  py -3.12 -m what.webapp
 ) else (
-  "%PYTHON_EXE%" -m dsagent.webapp
+  "%PYTHON_EXE%" -m what.webapp
 )
 endlocal
 

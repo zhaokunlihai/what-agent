@@ -24,13 +24,13 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent import tools as tools_mod  # noqa: E402
-from dsagent import undo  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.tools import ToolContext, execute_tool  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what import tools as tools_mod  # noqa: E402
+from what import undo  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.tools import ToolContext, execute_tool  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -154,7 +154,7 @@ def main() -> int:
                                                  for m in tool_msgs), str(tool_msgs[-1].get("content"))[:80])
 
     print("\n== 5. 校验器缓存：连续 200 次参数校验 < 80ms ==")
-    from dsagent.tools import validate_arguments
+    from what.tools import validate_arguments
 
     def _validate_many():
         for _ in range(200):

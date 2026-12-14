@@ -1,0 +1,22 @@
+{
+  "id": "demo-settings",
+  "name": "示例插件（配置表单演示）",
+  "version": "1.0.0",
+  "description": "演示 Tier-0 声明式插件：只写 plugin.json，Web 控制台自动按 configSchema 生成可编辑表单并保存到 output/plugin-config/。",
+  "permissions": ["ui:settings"],
+  "contributes": {
+    "settingsSections": [{"id": "demo", "title": "示例设置"}],
+    "statusBarItems": [{"id": "demo-status", "label": "Demo"}]
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "enabled": {"type": "boolean", "title": "启用示例插件", "default": true},
+      "label": {"type": "string", "title": "显示标签", "description": "状态栏显示的文字", "default": "Demo"},
+      "mode": {"type": "string", "title": "运行模式", "enum": ["auto", "strict", "off"], "default": "auto"},
+      "max_items": {"type": "integer", "title": "最大条数", "default": 10},
+      "keywords": {"type": "array", "title": "关键词（JSON 数组）", "default": []}
+    },
+    "required": ["enabled"]
+  }
+}

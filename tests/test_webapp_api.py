@@ -22,8 +22,8 @@ os.environ["DSAGENT_NO_AUDIT"] = "1"
 _ENV_DIR = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_webapi_env_"))
 os.environ["DSAGENT_ENV_PATH"] = str(_ENV_DIR / ".env")
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent import webapp  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what import webapp  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -137,7 +137,7 @@ def main() -> int:
     info2 = client.get("/api/info").json()
     check("info 暴露图片上限", info2.get("max_images", 0) >= 1 and info2.get("max_upload_mb", 0) >= 1,
           str({k: info2.get(k) for k in ("max_images", "max_upload_mb")}))
-    from dsagent.images import compress_data_url
+    from what.images import compress_data_url
     tiny = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     same, note = compress_data_url(tiny)
     check("小图原样保留", same.startswith("data:image/") and note == "")
@@ -299,7 +299,7 @@ def main() -> int:
     check("取消钉住", r.status_code == 200 and len(r.json().get("anchors") or []) == 0)
 
     print("\n== 5. 历史消息接口 ==")
-    from dsagent import sessions as _sess
+    from what import sessions as _sess
     sid = "20261201-000000-hist"
     sess.save({
         "id": sid, "created_at": "2026-12-01T00:00:00", "turns": 1,

@@ -19,10 +19,10 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.loop import Agent, _alternatives_for, _DEFAULT_ALTERNATIVES  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.loop import Agent, _alternatives_for, _DEFAULT_ALTERNATIVES  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -127,7 +127,7 @@ def main() -> int:
           any("[系统强制指令]" in u for u in user_msgs))
 
     print("\n== 5. 系统提示里的硬规则 ==")
-    from dsagent.prompt import static_prefix
+    from what.prompt import static_prefix
     prefix = static_prefix()
     check("提示词要求照做强制指令", "[系统强制指令]" in prefix and "必须照做" in prefix)
     check("提示词写明原样重发会中止", "中止本轮" in prefix)

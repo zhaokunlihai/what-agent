@@ -27,8 +27,8 @@ os.environ["DSAGENT_NO_AUDIT"] = "1"
 _ENV_DIR = pathlib.Path(tempfile.mkdtemp(prefix="advtest_env_"))
 os.environ["DSAGENT_ENV_PATH"] = str(_ENV_DIR / ".env")
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent import webapp  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what import webapp  # noqa: E402
 
 PASS = 0
 FAIL = 0

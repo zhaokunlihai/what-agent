@@ -12,7 +12,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.images import (  # noqa: E402
+from what.images import (  # noqa: E402
     ImageError,
     build_user_content,
     encode_image,

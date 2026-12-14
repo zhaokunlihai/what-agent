@@ -16,16 +16,16 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.history import repair_tool_pairs  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.tools import (  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.history import repair_tool_pairs  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.tools import (  # noqa: E402
     ToolContext,
     coerce_arguments,
     execute_tool,
 )
-from dsagent.ui import UI  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -106,7 +106,7 @@ def main() -> int:
     })
     code = (
         "import sys; sys.path.insert(0, r'%s');"
-        "from dsagent.config import load_config; c=load_config(workspace=r'%s');"
+        "from what.config import load_config; c=load_config(workspace=r'%s');"
         "print('OK', c.max_steps, c.max_tokens, c.auto_continue, c.auto_advance,"
         " c.max_tool_output, c.read_chunk_lines, c.compact_keep, c.temperature)" % (ROOT, tmp)
     )
@@ -119,7 +119,7 @@ def main() -> int:
                      "DSAGENT_TEMPERATURE": "0.7"})
     code2 = (
         "import sys; sys.path.insert(0, r'%s');"
-        "from dsagent.config import load_config; c=load_config(workspace=r'%s');"
+        "from what.config import load_config; c=load_config(workspace=r'%s');"
         "print('OK', c.max_steps, c.temperature)" % (ROOT, tmp)
     )
     proc2 = subprocess.run([sys.executable, "-c", code2], capture_output=True, text=True, encoding="utf-8", errors="replace", env=good_env)
@@ -292,7 +292,7 @@ def main() -> int:
     check("恢复后历史合法（无悬空调用）", not changed and not dangling, str(changed))
 
     print("\n== 9. 压缩后工具配对不能被拆散 ==")
-    from dsagent.compact import split_messages
+    from what.compact import split_messages
 
     history = [{"role": "system", "content": "sys"}]
     for turn in range(12):

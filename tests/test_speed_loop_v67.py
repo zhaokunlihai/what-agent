@@ -38,15 +38,15 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import context as context_mod  # noqa: E402
-from dsagent import loop as loop_mod  # noqa: E402
-from dsagent import tools as tools_mod  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.context import reset_snapshot_cache, snapshot_cache_stats  # noqa: E402
-from dsagent.llm import LLM  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.speed import CORE_TOOL_NAMES, plain_answer_budget  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import context as context_mod  # noqa: E402
+from what import loop as loop_mod  # noqa: E402
+from what import tools as tools_mod  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.context import reset_snapshot_cache, snapshot_cache_stats  # noqa: E402
+from what.llm import LLM  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.speed import CORE_TOOL_NAMES, plain_answer_budget  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0

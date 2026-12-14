@@ -15,13 +15,13 @@ import httpx
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import dsagent.llm as llm_mod  # noqa: E402
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.llm import LLM, LLMStreamError  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.tools import ToolContext, execute_tool  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+import what.llm as llm_mod  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.llm import LLM, LLMStreamError  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.tools import ToolContext, execute_tool  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -154,7 +154,7 @@ def main() -> int:
         ok, out = execute_tool(ctx, "append_file", {"path": "new.md", "content": "从头开始"})
         check("不存在则新建", ok and (tmp / "new.md").read_text(encoding="utf-8") == "从头开始")
         check("append_file 在审批清单里", "append_file" in __import__(
-            "dsagent.tools", fromlist=["NEEDS_APPROVAL"]).NEEDS_APPROVAL)
+            "what.tools", fromlist=["NEEDS_APPROVAL"]).NEEDS_APPROVAL)
     finally:
         llm_mod.time.sleep = old_sleep
 

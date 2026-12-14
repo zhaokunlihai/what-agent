@@ -9,9 +9,9 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess
-from dsagent.config import Config
-from dsagent.tools import ToolContext, ToolError, tool_fill_template
+from what import sessions as sess
+from what.config import Config
+from what.tools import ToolContext, ToolError, tool_fill_template
 
 PASS = 0
 FAIL = 0

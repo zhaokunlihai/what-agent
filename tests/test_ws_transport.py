@@ -4,7 +4,7 @@
   1. DSAGENT_TRANSPORT=auto|ws|longpoll|poll 模式开关（/api/tab/info 暴露 transport/ws）；
   2. 同进程 TestClient WebSocket：since 续传、去重、心跳、done 后 close 帧、关闭清理；
   3. 真实 uvicorn 子进程 E2E（随机端口，不用 8765）：
-     - `python -m dsagent.webapp` 冒烟：握手成功 + 服务端心跳帧 + ws_clients 计数；
+     - `python -m what.webapp` 冒烟：握手成功 + 服务端心跳帧 + ws_clients 计数；
      - 种子事件服务器：since 续传 [3,4,5]（不重不漏）、live 推送延迟、
        长轮询 wait 延迟对比、done 后 close 帧、断线重连 lastId+1 不重复；
   4. 降级决策（Python 复刻前端策略）：ws 失败 2 次 → longpoll → poll；
@@ -177,7 +177,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-import dsagent.webapp as webapp
+import what.webapp as webapp
 
 # 把 PROJECT_ROOT 指到临时目录：没有 mcp.json → 不启动 MCP 子进程
 webapp.PROJECT_ROOT = Path(os.environ["DSAGENT_WS_E2E_ROOT"])
@@ -463,7 +463,7 @@ function loadTransport(opts) {
 # ---------------------------------------------------------------- 同进程注入工具
 def make_tab(tab_id: str, events: list[dict], active: bool = False):
     """直接往 AppState.tabs 注入一个 TabState（子进程里做不了，同进程可做）。"""
-    from dsagent import webapp
+    from what import webapp
 
     state = webapp.get_state()
     tab = webapp.TabState(state, tab_id)
@@ -475,7 +475,7 @@ def make_tab(tab_id: str, events: list[dict], active: bool = False):
 
 
 def drop_tabs(*tab_ids: str) -> None:
-    from dsagent import webapp
+    from what import webapp
 
     state = webapp.get_state()
     for tab_id in tab_ids:
@@ -549,7 +549,7 @@ def decide_channel(mode: str, current: str, ws_failures: int,
 # ---------------------------------------------------------------- 1. 模式开关单元测试
 def test_transport_modes() -> None:
     section("1. DSAGENT_TRANSPORT 模式开关（后端读取/归一化）")
-    from dsagent import webapp
+    from what import webapp
 
     with env_var("DSAGENT_TRANSPORT", None):
         check("未设置时默认 auto", webapp.transport_mode() == "auto", webapp.transport_mode())
@@ -574,7 +574,7 @@ def test_transport_modes() -> None:
 # ---------------------------------------------------------------- 2. /api/tab/info 模式暴露
 def test_info_exposes_transport(client) -> None:
     section("2. /api/tab/info · /api/tab/status 暴露传输模式与能力")
-    from dsagent import webapp
+    from what import webapp
 
     paths = {getattr(route, "path", ""): type(route).__name__ for route in webapp.app.routes}
     check("/ws/tab 以 WebSocketRoute 注册",
@@ -606,7 +606,7 @@ def test_ws_since_and_heartbeat(client) -> None:
     section("3. 同进程 WebSocket：since 续传 / 去重 / 心跳 / done-close / 断开清理")
     from starlette.websockets import WebSocketDisconnect
 
-    from dsagent import webapp
+    from what import webapp
 
     drop_tabs("unit-ws")
     make_tab("unit-ws", [{"i": i, "type": "text", "text": f"e{i}"} for i in range(1, 6)])
@@ -671,7 +671,7 @@ def test_ws_resume_no_duplicates(client) -> None:
     section("4. 断线重连 since=lastId+1：不丢不重")
     from starlette.websockets import WebSocketDisconnect
 
-    from dsagent import webapp
+    from what import webapp
 
     drop_tabs("unit-resume")
     tab = make_tab("unit-resume", [{"i": i, "type": "text", "text": f"e{i}"} for i in range(1, 6)],
@@ -810,7 +810,7 @@ def test_fallback_decision() -> None:
 # ---------------------------------------------------------------- 9. 前端 TransportManager
 def test_frontend_transport() -> None:
     section("9. 前端 TransportManager：静态标识 + node 真实执行降级逻辑")
-    from dsagent.webui import INDEX_HTML
+    from what.webui import INDEX_HTML
 
     match = re.search(r"<script>(.*?)</script>", INDEX_HTML, re.S)
     js = match.group(1) if match else ""
@@ -881,16 +881,16 @@ def test_frontend_transport() -> None:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-# ---------------------------------------------------------------- 10. 真实 uvicorn 冒烟（-m dsagent.webapp）
+# ---------------------------------------------------------------- 10. 真实 uvicorn 冒烟（-m what.webapp）
 def test_real_uvicorn_smoke() -> None:
-    section("10. 真实 uvicorn 子进程冒烟（随机端口，`python -m dsagent.webapp`）")
+    section("10. 真实 uvicorn 子进程冒烟（随机端口，`python -m what.webapp`）")
     port = free_port()
     workdir = pathlib.Path(tempfile.mkdtemp(prefix="dsagent_ws_smoke_"))
     env = server_env(port, {"DSAGENT_WS_HEARTBEAT": "1"}, cwd=workdir)
     stdout_path = workdir / "server.out"
     stdout_path.write_text("", encoding="utf-8")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "dsagent.webapp"],
+        [sys.executable, "-m", "what.webapp"],
         cwd=str(workdir), env=env,
         stdout=stdout_path.open("w", encoding="utf-8"),
         stderr=subprocess.STDOUT,
@@ -1055,7 +1055,7 @@ def main() -> int:
     print("v67 WS 传输测试开始（真实 uvicorn 子进程用随机端口，不碰 8765）")
     from starlette.testclient import TestClient
 
-    from dsagent import webapp
+    from what import webapp
 
     client = TestClient(webapp.app)
     try:

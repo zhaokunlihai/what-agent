@@ -16,7 +16,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import Config  # noqa: E402
+from what.config import Config  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -38,10 +38,10 @@ def fresh_prompt(env_value: str | None):
         os.environ.pop("DSAGENT_ANSWER_STYLE", None)
     else:
         os.environ["DSAGENT_ANSWER_STYLE"] = env_value
-    import dsagent.speed as speed_mod
+    import what.speed as speed_mod
 
     speed_mod.reset_caches()
-    import dsagent.prompt as prompt_mod
+    import what.prompt as prompt_mod
 
     importlib.reload(prompt_mod)
     return prompt_mod
@@ -94,7 +94,7 @@ def main() -> int:
     check("默认 style 与显式 conclusion_first 前缀不同", a1 != b1)
     check("同风格重复构建字节一致", prompt5.static_prefix() == a1)
 
-    import dsagent.speed as speed_mod
+    import what.speed as speed_mod
 
     speed_mod.reset_caches()
     p_sl, _ = prompt5.build_prompt_parts(cfg, env_snapshot="snap1")

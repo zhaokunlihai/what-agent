@@ -23,12 +23,12 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.speed import select_tool_schemas  # noqa: E402
-from dsagent.tools import TOOL_SCHEMAS, ToolContext, VALID_TOOL_NAMES, execute_tool  # noqa: E402
-from dsagent.ui import UI  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.speed import select_tool_schemas  # noqa: E402
+from what.tools import TOOL_SCHEMAS, ToolContext, VALID_TOOL_NAMES, execute_tool  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0

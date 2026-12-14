@@ -23,11 +23,11 @@ from types import SimpleNamespace as NS
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import sessions as sess  # noqa: E402
-from dsagent.config import Config  # noqa: E402
-from dsagent.llm import LLM, VLLM_TOOL_PARSER_HINT  # noqa: E402
-from dsagent.loop import Agent  # noqa: E402
-from dsagent.tools import (  # noqa: E402
+from what import sessions as sess  # noqa: E402
+from what.config import Config  # noqa: E402
+from what.llm import LLM, VLLM_TOOL_PARSER_HINT  # noqa: E402
+from what.loop import Agent  # noqa: E402
+from what.tools import (  # noqa: E402
     PARALLEL_TASK_TOOL,
     TASK_TOOL,
     TOOL_SCHEMAS,
@@ -43,7 +43,7 @@ from dsagent.tools import (  # noqa: E402
     tool_example,
     validate_arguments,
 )
-from dsagent.ui import UI  # noqa: E402
+from what.ui import UI  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -567,15 +567,15 @@ def run_schema_tests() -> None:
     check("schema 参数结构未改动（只许改描述/示例）", not structure_bad,
           str(structure_bad[:3]))
 
-    # v67.6 新增了 project_overview / read_many 两个工具，schema 总量会变大；
+    # v67.6 新增了 project_overview / read_many 两个工具，v68.3 新增 ask_user（决策卡）；
     # 「瘦身」只针对 v67 原有 22 个工具比较（新工具单列检查有示例即可）。
-    _new_tools = {"project_overview", "read_many"}
+    _new_tools = {"project_overview", "read_many", "ask_user"}
     _origin_schemas = [
         item for item in TOOL_SCHEMAS
         if (item.get("function") or {}).get("name") not in _new_tools
     ]
-    check("v67.6 新增工具（project_overview/read_many）不算进瘦身基线",
-          len(_origin_schemas) == len(TOOL_SCHEMAS) - 2,
+    check("v67.6/v68 新增工具（project_overview/read_many/ask_user）不算进瘦身基线",
+          len(_origin_schemas) == len(TOOL_SCHEMAS) - 3,
           f"{len(_origin_schemas)}/{len(TOOL_SCHEMAS)}")
     after = len(json.dumps(_origin_schemas, ensure_ascii=False))
     check("schema 比改动前更短（瘦身，仅原有工具）", after < SCHEMA_CHARS_BEFORE,
@@ -662,7 +662,7 @@ def run_qwen_tool_call_tests() -> None:
     cfg = Config(api_key="x", base_url="http://example/v1", model="qwen3-test")
     content = (
         "好的，我先读配置。\n"
-        '<tool_call>{"name": "read_file", "arguments": {"path": "dsagent/config.py"}}</tool_call>'
+        '<tool_call>{"name": "read_file", "arguments": {"path": "what/config.py"}}</tool_call>'
     )
     llm = fake_llm(cfg, [[llm_chunk(content=content, finish="tool_calls")]])
     events = list(llm.stream([{"role": "user", "content": "读配置"}], [{"type": "function"}]))
@@ -671,7 +671,7 @@ def run_qwen_tool_call_tests() -> None:
     check("正文 <tool_call> 被解析成 tool_calls",
           len(calls) == 1 and calls[0]["name"] == "read_file", str(calls))
     check("解析出的参数是合法 JSON",
-          json.loads(calls[0]["arguments"]) == {"path": "dsagent/config.py"},
+          json.loads(calls[0]["arguments"]) == {"path": "what/config.py"},
           calls[0]["arguments"] if calls else "")
     check("正文里的 <tool_call> 标签被清除",
           "<tool_call>" not in (final.get("content") or ""), final.get("content")[:80])

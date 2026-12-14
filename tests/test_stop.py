@@ -10,8 +10,8 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import Config
-from dsagent.tools import ToolContext, tool_run_shell
+from what.config import Config
+from what.tools import ToolContext, tool_run_shell
 
 PASS = 0
 FAIL = 0

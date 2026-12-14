@@ -1,0 +1,3 @@
+# 可选：启用 PostgreSQL 存储后端时安装（默认文件后端不需要）
+psycopg[binary]>=3.2
+pgserver>=0.1.4

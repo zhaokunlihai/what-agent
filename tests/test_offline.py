@@ -12,7 +12,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent.config import check_offline_endpoint, load_config  # noqa: E402
+from what.config import check_offline_endpoint, load_config  # noqa: E402
 
 PASS = 0
 FAIL = 0

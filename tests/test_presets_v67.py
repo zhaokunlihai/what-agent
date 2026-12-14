@@ -67,7 +67,7 @@ def test_api() -> None:
     print("\n== 1. 预设 API（应用/持久化/保存/删除/边界） ==")
     from starlette.testclient import TestClient
 
-    import dsagent.webapp as webapp
+    import what.webapp as webapp
 
     state = webapp.get_state()
     old_workspace = state.cfg.workspace
@@ -200,7 +200,7 @@ def test_api() -> None:
 
 def test_frontend() -> None:
     print("\n== 2. 前端预设控件与语法 ==")
-    from dsagent.webui import INDEX_HTML
+    from what.webui import INDEX_HTML
 
     for marker in ("presetSelect", "btnPresetSave", "refreshPresetSelect", "applyPresetToView",
                    "已写入 .env，刷新/重启后保持", "存为预设", "syncThinkingFromInfo"):
@@ -252,7 +252,7 @@ def test_browser_e2e() -> None:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
     })
-    proc = subprocess.Popen([sys.executable, "-m", "dsagent.webapp"],
+    proc = subprocess.Popen([sys.executable, "-m", "what.webapp"],
                             cwd=str(workspace), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{port}"

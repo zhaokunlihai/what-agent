@@ -19,9 +19,9 @@ import openai
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from dsagent import llm as llm_mod  # noqa: E402
-from dsagent.config import Config, load_config  # noqa: E402
-from dsagent.llm import LLM  # noqa: E402
+from what import llm as llm_mod  # noqa: E402
+from what.config import Config, load_config  # noqa: E402
+from what.llm import LLM  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -68,9 +68,13 @@ def env_config(env: dict) -> Config:
     full = dict(os.environ)
     full.update(env)
     full["DEEPSEEK_API_KEY"] = "test-key"
+    # 测试隔离：项目根 .env 可能被用户按预设写入 DSAGENT_ENABLE_THINKING=0/1；
+    # load_dotenv_file 只补"环境里没有的 key"，所以这里显式占位，避免被 .env 污染。
+    if "DSAGENT_ENABLE_THINKING" not in env:
+        full["DSAGENT_ENABLE_THINKING"] = ""
     code = (
         "import sys, json; sys.path.insert(0, r'%s');"
-        "from dsagent.config import load_config;"
+        "from what.config import load_config;"
         "c=load_config(workspace=r'%s');"
         "print(json.dumps({'thinking': c.enable_thinking, 'extra': c.extra_body}))"
         % (ROOT, tempfile.gettempdir())
@@ -161,7 +165,7 @@ def main() -> int:
           str(sorted(llm5.client.chat.completions.kwargs[-1].keys())))
 
     print("\n== 5. CLI 参数与显示 ==")
-    from dsagent.__main__ import build_parser
+    from what.__main__ import build_parser
 
     args = build_parser().parse_args(["--no-thinking"])
     check("--no-thinking 可解析", args.no_thinking is True and args.thinking is False)
