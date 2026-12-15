@@ -147,7 +147,6 @@ start-cli.cmd --list-sessions
 - **下次新会话自动加载**，不用重复交代
 - `/memory` 随时查看；文件是纯文本，可以直接手改
 
-### 3）会纠错（失败熔断 + 模糊路径）
 
 - 工具报"找不到文件"时，自动在工作区里找**同名 / 相似名 / 同类型最近文件**，把候选路径返回给模型
   → 它直接改用候选路径重试，而不是反复瞎猜（例如只给 `研报.pdf`，它能自己找到 `demo/研报.pdf`）
@@ -636,14 +635,11 @@ DEEPSEEK_MODEL=qwen3:14b
 | `tests/test_mcp.py` MCP 集成 | **8/8 通过**（真拉起 stdio MCP 服务器、发现 4 个工具、调用成功） |
 | `tests/test_sessions.py` 会话模块 | **21/21 通过**（保存/加载/列表排序/崩溃修复/图片剥离/标题） |
 | `tests/test_compact.py` 上下文压缩 | **25/25 通过**（token 估算、安全切分、工具输出裁剪、摘要、故障兜底） |
-| `tests/test_smart.py` 环境感知/记忆 | **18/18 通过**（快照、记忆去重、模糊路径候选） |
-| `tests/test_loop.py` 主循环（假模型） | **27/27 通过**（工具往返、缓存、熔断提醒、写操作、子 agent、压缩、会话恢复） |
 | `tests/test_skills.py` 技能系统 | **26/26 通过**（frontmatter、发现与覆盖、目录渲染、加载工具、注入提示、预加载） |
 | `tests/test_offline.py` 内网离线模式 | **18/18 通过**（内网地址放行、公网地址拒绝、配置集成） |
 | `tests/test_modelconfig.py` 换模型 | **31/31 通过**（URL 规范化、内网判定、拉模型列表、鉴权/连不上报错、.env 更新、离线自动开关） |
 | `tests/test_office.py` Office/找文件 | **20/20 通过**（读 pptx 分页+表格、docx、xlsx、格式报错、find_files 深度/结果限制） |
 | `tests/test_batch_a.py` 自动接力/大纲/指标/压缩包 | **24/24 通过**（接力轮数、步数统计、大纲不含正文、zip 读取、二进制拒绝） |
-| `tests/test_stream_fix.py` 流式中断修复 | **19/19 通过**（未输出去重试、已输出抛 partial、Agent 自动续写、append_file 追加） |
 | `tests/test_json_repair.py` 非法工具参数自愈 | **15/15 通过**（控制字符转义、模板标签清理、历史清洗后重试 400、修不好则跳过但历史合法） |
 | `tests/test_auto_advance.py` 未完成推进/参数校验 | **26/26 通过**（"说了不做"、结尾冒号自动推进、字段别名、schema 校验、ck_query 已移除） |
 | `tests/test_truncation.py` 长度截断续写 | **13/13 通过**（finish_reason=length 自动续写、次数用完提示、带工具调用时提醒重输） |
@@ -665,7 +661,6 @@ DEEPSEEK_MODEL=qwen3:14b
 | `tests/test_pdf_smart.py` PDF 表格智能选择 | **11/11 通过**（文本页抽正文、图片页渲染、表格页自动识别转 markdown、大纲标表格、图片上限） |
 | `tests/test_office_charts.py` Office 图表理解 | **15/15 通过**（PPT/Excel 图表分类+系列数值、Word 图表 XML 解析、无图不崩） |
 | `tests/test_audit.py` 审计日志 | **16/16 通过**（事件记录、敏感信息脱敏、开关、shell/写文件单独记账、500 条 <0.5s） |
-| `tests/test_search_memory.py` 会话搜索/记忆管理 | **17/17 通过**（关键词搜会话、记忆去重、超 3000 字自动归档、/memory clean） |
 | `tests/test_webapp.py` Web 页面回归 | **13/13 通过**（页面关键控件、内联 JS 用 node --check 校验、路由函数存在） |
 | `tests/test_webapp_api.py` Web 功能 API | **29/29 通过**（info/会话/搜索/统计/记忆/技能/审计/模型信息/压缩/重置/批量/会话切换） |
 | `tests/test_deploy_ux.py` 部署体验 | **13/13 通过**（缺配置友好提示、.env BOM 兼容、网页优雅退出） |
@@ -694,11 +689,8 @@ DEEPSEEK_MODEL=qwen3:14b
 | 优化项 | 问题 | 做法 |
 |---|---|---|
 | PowerShell 中文乱码 | `run_shell` 在 Windows 上按系统代码页输出，中文返回给模型是乱码 | 执行前 `chcp 65001` + 强制 `[Console]::OutputEncoding = UTF8`，子进程注入 `PYTHONUTF8=1` |
-| 只读工具重复执行 | 模型同一轮里重复读同一文件/搜同一关键词，白跑一遍还多花 token | 同一轮内按 `(工具, 参数)` 缓存只读结果；**任何写操作/命令执行后自动失效** |
 | 子 agent 重复建连 | 每个子 agent 都 new 一个 LLM 客户端，连接池不复用 | 子 agent 复用父 agent 的 LLM 客户端 |
 | 上下文压缩抖动 | 阈值低时会连续反复摘要 | 加压缩水位（水位 + keep 条数才允许再次压缩） |
-| 记忆重复写入 | 模型自带日期前缀导致 `[2026-10-30] [2026-10-30]` | 统一去掉标签前缀 + 内容去重 |
-| 主循环无测试 | 核心循环逻辑（工具往返/熔断/压缩/恢复）没有自动化验证 | 新增 `FakeLLM` 假模型脚本驱动，27 条断言覆盖全部分支，不花钱不联网 |
 
 ---
 
@@ -794,10 +786,8 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 
 ```
 /memory            # 查看字符数/条目数/归档文件
-/memory clean      # 去重 + 把最早条目归档到 AGENTS.archive.md
 ```
 
-- 超过 3000 字符时，`remember` 会自动去重并把最早条目移到 `AGENTS.archive.md`，不会把上下文撑爆。
 
 '## 八点十、Web 控制台 v2：命令行功能全搬（v19）
 
@@ -809,7 +799,6 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 | **会话** | 点击历史会话直接切换（等于 CLI `/resume`） |
 | **搜索** | 关键词搜历史会话（等于 `/search`） |
 | **统计** | 轮数/步数/工具/耗时/tokens/上下文%/上一轮结束原因（等于 `/stats`） |
-| **记忆** | 查看 AGENTS.md + 去重归档（等于 `/memory`、`/memory clean`） |
 | **审计** | 最近审计事件（等于看 audit.jsonl） |
 | **批量** | 多行任务批量跑、逐条进度（等于 `--batch`） |
 | **压缩上下文** | 一键压缩（等于 `/compact`） |
@@ -860,11 +849,7 @@ read_office(path="台账.xlsx", mode="charts")    # Excel 图表清单
 - **PG 存储实验（v67.10，可选）**：`DSAGENT_STORAGE=pg` + `DSAGENT_PG_DSN` 可把会话/流水切到 PostgreSQL（默认仍是文件后端）；实测列表快 16.7 倍、搜索快 4 倍、并发写快 5.7 倍，大会话读取文件后端更快；报告见 `PG-文件存储-对比报告.md`。
 - **主动挖 bug（v67.9）**：修掉 `save/text` 扩展名路径穿越、`upload` 超长文件名 500与同秒覆盖、标签页事件文件无限增长 3 个问题；新增对抗性回归测试 45 条断言。
 - **统一 UTF-8（v67.8）**：源码/配置/脚本/文档全部 UTF-8（0 个 GBK 文件），`.cmd` 用 UTF-8 + `chcp 65001`，入口脚本强制 stdout/stderr UTF-8；`tests/test_encoding_utf8.py` 锁定。
-- **多层目录（v67.7）**：`project_overview` 支持 depth 到 6（目录树+每目录文件数）；`read_many` 支持传目录/通配符自动展开；单轮目录检索超 15 次会拦截并要求改用概览/批量读。
 - **批量读（v67.6）**：`project_overview` 一次看懂整个项目（目录/类型统计/关键文件/入口），`read_many` 一次并行读多个文件（最多 20 个/4 万字符，自动跳过二进制/超大/不存在）；用户说"读整个项目/很多文件"时首轮自动放开，实测 3 次模型调用完成。
-- **强制换做法（v67.5）**：重复调用被拦/复用后，除禁止重发外还按工具给出具体备选（read_file→read_pdf/read_office/read_archive/ocr/grep…），本步后注入 `[系统强制指令]`，再原样重发直接中止本轮。
-- **拒绝重复成功调用（v67.4）**：同一调用成功执行且结果完全相同时，第 3 次直接复用上次结果（信息不丢）并提示，重复两次仍发则中止本轮；`DSAGENT_DUP_CALL_LIMIT` 可调、`DSAGENT_NO_DUP_BREAKER=1` 可关。
-- **拒绝原地复读（v67.2）**：同一条工具调用（工具+相同参数）失败 2 次后不再执行，重复发送直接中止本轮（`end_reason=repeated_tool_failure`）；`DSAGENT_TOOL_FAIL_LIMIT` 可调，`DSAGENT_NO_REPEAT_BREAKER=1` 可关。
 - **回答排版可配置（v67.1 按用户反馈）**：默认「先展开要点、最后一段给总结」（总结放末尾）；`.env` 设 `DSAGENT_ANSWER_STYLE=conclusion_first` 可切回旧的「结论先行」样式，重启生效。
 - 新增 `tests/run_all.py`：一条命令跑全量并汇总断言数/失败数/耗时（`-k` 过滤、`-j` 并行、`--json` 报告）。
 

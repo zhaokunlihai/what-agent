@@ -1,4 +1,4 @@
-﻿"""v68.3 五合一测试：决策卡 ask_user / 后台任务 task_runner / 模型降级 / 升级 manifest / Tier-0 插件。
+"""v68.3 五合一测试：决策卡 ask_user / 后台任务 task_runner / 模型降级 / 升级 manifest / Tier-0 插件。
 
 借鉴参考项目：
 - nengyong-bot `harness/agent.ts` + `tasks.ts`：聊天/执行两层分离、ask/decision cards、模型降级；

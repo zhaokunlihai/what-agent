@@ -5,6 +5,9 @@ cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
+rem Optional: run-web.cmd 8788  (override port for this run; .env still works without arg)
+if not "%~1"=="" set "DSAGENT_WEB_PORT=%~1"
+
 call "%~dp0_pick-python.cmd"
 if errorlevel 1 (
   echo.
@@ -13,14 +16,19 @@ if errorlevel 1 (
   call "%~dp0_pick-python.cmd"
 )
 if errorlevel 1 (
-  echo [x] Python still not available. See DEPLOY-??.md section 8.
+  echo [x] Python still not available. See DEPLOY section 8.
   pause
   exit /b 1
 )
 
 echo ============================================================
 echo   dsagent web console
-echo   Open in browser:  http://127.0.0.1:8765
+if defined DSAGENT_WEB_PORT (
+  echo   端口：%DSAGENT_WEB_PORT%（命令行指定）
+) else (
+  echo   端口：默认 8777（可在 .env 里改 DSAGENT_WEB_PORT）
+)
+echo   用法：run-web.cmd 8788    指定端口
 echo   Stop: press Ctrl+C in this window
 echo ============================================================
 echo.

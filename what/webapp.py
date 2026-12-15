@@ -676,6 +676,7 @@ async def api_chat(request: Request) -> StreamingResponse | JSONResponse:
                     title = clean[:30] + ("…" if len(clean) > 30 else "")
                     if title:
                         sess.rename_session(state.agent.session_id, title)
+                        state.agent.title = title  # v69.1 同步内存标题，防止下一次保存被覆盖
                 except Exception:  # noqa: BLE001
                     pass
             push({"type": "done", "answer": answer})
@@ -1129,7 +1130,14 @@ async def api_session_rename(request: Request) -> JSONResponse:
     title = str(body.get("title") or "").strip()
     if not sid or not title:
         return JSONResponse({"ok": False, "error": "缺少会话 id 或标题"}, status_code=400)
+    state, tab = _tab_state(request)
     ok = sess.rename_session(sid, title)
+    if ok:
+        # v69.1：同步内存里的 Agent 标题，否则下一轮 save_state 会把旧标题写回去
+        if getattr(tab.agent, "session_id", "") == sid:
+            tab.agent.title = title
+        if getattr(state.agent, "session_id", "") == sid:
+            state.agent.title = title
     return JSONResponse({"ok": ok, "session_id": sid, "title": title})
 
 
@@ -3275,16 +3283,28 @@ setInterval(loadInfo, 15000);
 
 
 
+def _read_env_text(env_file: Path) -> str:
+    """读 .env：兼容 UTF-8 / UTF-8 BOM / 记事本 UTF-16（老机器常见坑）。"""
+    raw = env_file.read_bytes()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace").lstrip("\ufeff")
+    return raw.decode("utf-8-sig", errors="replace").lstrip("\ufeff")
+
+
 def _web_env(name: str, default: str = "") -> str:
     """优先环境变量，其次读项目根目录 .env（供 DSAGENT_WEB_* 使用）。"""
     value = (os.getenv(name) or "").strip()
     if value:
         return value
     try:
-        env_file = Path.cwd() / ".env"
-        if env_file.is_file():
-            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
+        from .config import PROJECT_ROOT
+
+        candidates = [Path.cwd() / ".env", PROJECT_ROOT / ".env"]
+        for env_file in candidates:
+            if not env_file.is_file():
+                continue
+            for line in _read_env_text(env_file).splitlines():
+                line = line.strip().lstrip("\ufeff")
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, _, raw = line.partition("=")
@@ -3319,10 +3339,11 @@ def main() -> int:
         print("请把上面的错误信息发给维护者，或运行 start-cli.cmd check 自检。")
         return 1
 
-    port = int(_web_env("DSAGENT_WEB_PORT", "8765") or 8765)
+    port = int(_web_env("DSAGENT_WEB_PORT", "8777") or 8777)
     host = _web_env("DSAGENT_WEB_HOST", "127.0.0.1") or "127.0.0.1"
     token_on = bool(_web_env("DSAGENT_WEB_TOKEN"))
     print(f"dsagent 网页控制台启动中：http://127.0.0.1:{port}")
+    print(f"（端口来源：环境变量/.env/默认 8777；被占用时可用 run-web.cmd 8788 指定端口）")
     print(f"事件传输：DSAGENT_TRANSPORT={transport_mode()}（auto=WS 优先，失败自动回退长轮询/短轮询；"
           f"设 longpoll 可一键退回 v66 稳定通道）")
     if host not in ("127.0.0.1", "localhost"):

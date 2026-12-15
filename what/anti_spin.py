@@ -1,8 +1,8 @@
-"""v68 弱模型防打转（anti spin）：参数归一化判重 + 步内去重 + 无信息增量检测 + 每轮预算。
+"""v68 弱模型防打转（anti spin）：无信息增量检测 + 单轮预算 + 单轮超时。
 
 针对内网小模型的两个真实毛病：
-1. **换写法绕过熔断**：v67 的签名是"工具 + 原始参数"，`./a.txt`、`a.txt`、`"a.txt"`、`A.TXT`
-   在 Windows 上是同一个文件，却被当成不同调用 → 模型反复读同一个文件/跑同一条命令；
+1. **换写法反复读**：同一文件用 `./a.txt`、`a.txt`、`"a.txt"`、`A.TXT` 等写法反复读，
+   消耗上下文却没有新信息；
 2. **无信息增量硬耗**：模型不断换工具/换参数，但拿到的还是同样的内容，直到步数上限。
 
 本模块借鉴参考项目思路（来源：GitHub `zhukunpenglinyutong` 的 nengyong-bot / desktop-cc-gui /
@@ -14,16 +14,12 @@ dsh-ccgui），逐条对应关系：
 | nengyong-bot `harness/turn.ts`：`silenceSeconds` 超时 → 抛可读错误；`finishReason=tool-calls` 用尽步数 → `outOfSteps` 可读收口 | 无进展连击 → 先强制提醒再收口；步数用尽给可读说明 |
 | nengyong-bot `harness/agent.ts`：`turnNote` 放每轮变量、固定规则在前（命中前缀缓存） | prompt.py 的硬规则与"每轮变量放末尾"约定 |
 | desktop-cc-gui：统一事件信封 `{runId,seq,kind,data,ts}` + 状态规范化 | 签名归一化 + loop 里统一的 `guard` 事件（含 kind/reason/sig/count/streak/ts） |
-| dsh-ccgui：能力边界写明"禁止什么/允许哪些下一步" | 拦截消息统一给"禁止项 + 允许的下一步（备选工具/做法）" |
 
 提供：
 - ``call_signature``：归一化签名（路径/大小写/引号/空白/数字与布尔字符串/列表顺序）；
-- ``SpinGuard``：一轮内的调用计数、工作区变更计数、结果去重与无进展连击、调用预算、单轮超时。
+- ``SpinGuard``：结果去重与无进展连击、调用预算、单轮超时。
 
 环境变量（都可关闭）：
-- ``DSAGENT_SAME_CALL_LIMIT``（默认 3，0=关）：同一归一化调用在工作区没变化时最多执行几次；
-- ``DSAGENT_NO_SAME_CALL_BREAKER=1``：关闭上面的硬拦截；
-- ``DSAGENT_NO_INSTEP_DUP=1``：关闭"同一步内重复调用只执行第一次"；
 - ``DSAGENT_NO_PROGRESS_STEPS``（默认 4，0=关）：连续几步没有新信息后强制提醒；
 - ``DSAGENT_NO_PROGRESS_ABORT_AFTER``（默认 2）：提醒后继续无进展几步就中止本轮；
 - ``DSAGENT_NO_PROGRESS_BREAKER=1``：关闭无进展检测；
@@ -49,11 +45,6 @@ _PATH_KEYS = frozenset({
     "save_to", "output_path", "input_path", "output_dir", "workdir",
 })
 
-# 会真正改变工作区的工具：成功后同一调用的计数清零（允许"改完再看"）
-_MUTATING_TOOLS = frozenset({
-    "write_file", "append_file", "edit_file", "merge_files", "fill_template", "pdf_merge",
-})
-
 # 结果里跟"内容"无关的易变片段：做无进展指纹前先抹掉
 _VOLATILE_TS = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}:\d{2}(?:\.\d+)?")
 _VOLATILE_DURATION = re.compile(
@@ -63,18 +54,6 @@ _VOLATILE_DURATION = re.compile(
 
 def _env_off(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def same_call_limit() -> int:
-    """同一归一化调用（工作区无变化）的单轮执行上限；0=关闭。"""
-    from .limits import load_limits  # 延迟导入，避免模块循环依赖
-
-    return load_limits().effective_same_call_limit()
-
-
-def in_step_dedupe_enabled() -> bool:
-    """同一步内重复调用只执行第一次。"""
-    return not _env_off("DSAGENT_NO_INSTEP_DUP")
 
 
 def no_progress_steps() -> int:
@@ -92,7 +71,7 @@ def no_progress_abort_after() -> int:
 
 
 def tool_budget() -> int:
-    """单轮工具调用总预算（含被拦截的尝试）；0=关闭。"""
+    """单轮工具调用总预算；0=关闭。"""
     from .limits import load_limits
 
     return load_limits().effective_max_tool_calls()
@@ -247,24 +226,20 @@ class SpinGuard:
     """一轮对话内的"防打转"状态机。
 
     职责：
-    - 同一归一化调用（工作区无变化）执行次数达到上限 → 拦截；
-    - 同一步内重复调用 → 只执行第一次（由 loop 侧跳过，本类只提供判定）；
     - 工具结果去重，检测"连续多步没有新信息"；
-    - 单轮工具调用总预算。
+    - 单轮工具调用总预算、单轮超时。
     """
 
     def __init__(
         self,
         workspace: Any = None,
         *,
-        same_limit: int | None = None,
         progress_steps: int | None = None,
         abort_after: int | None = None,
         budget: int | None = None,
         timeout_minutes: float | None = None,
     ) -> None:
         self.workspace = str(workspace) if workspace else ""
-        self.same_limit = same_call_limit() if same_limit is None else max(0, int(same_limit))
         self.progress_steps = (
             no_progress_steps() if progress_steps is None else max(0, int(progress_steps))
         )
@@ -276,98 +251,42 @@ class SpinGuard:
             turn_timeout_minutes() if timeout_minutes is None else max(0.0, float(timeout_minutes))
         )
         self._started_at = time.monotonic()
-        self._counts: dict[str, dict[str, Any]] = {}
-        self._mut_seq = 0
         self._seen_results: set[str] = set()
         self._no_progress = 0
         self._nudged = False
+        self._step_new = False
+        self._step_calls = 0
         self._total_attempts = 0
         self._excerpts: list[str] = []
-        self.blocks = 0
 
     # ---------------------------------------------------------------- 签名
     def signature(self, tool_name: str, raw_args: Any) -> str:
         return call_signature(tool_name, raw_args, self.workspace)
 
-    # ---------------------------------------------------------------- 同一调用
-    def check_same_call(self, tool_name: str, raw_args: Any) -> dict[str, Any] | None:
-        """同一归一化调用在当前工作区状态下已执行够次数 → 返回拦截信息。"""
-        if not self.same_limit:
-            return None
-        info = self._counts.get(self.signature(tool_name, raw_args))
-        if not info:
-            return None
-        if info["mut_seq"] != self._mut_seq:
-            # 工作区变过：旧计数作废（允许"改完再看"）
-            info["count"] = 0
-            info["mut_seq"] = self._mut_seq
-            return None
-        if info["count"] >= self.same_limit:
-            return {
-                "sig": info["sig"],
-                "count": info["count"],
-                "excerpt": info["excerpt"],
-            }
-        return None
-
-    def note_blocked(self, signature: str) -> int:
-        """记录一次拦截，返回该调用被拦截的累计次数。"""
-        self.blocks += 1
-        info = self._counts.get(signature)
-        if info is None:
-            self._counts[signature] = {
-                "sig": signature, "count": 0, "excerpt": "", "blocks": 1, "mut_seq": self._mut_seq,
-            }
-            return 1
-        info["blocks"] = int(info.get("blocks", 0)) + 1
-        return int(info["blocks"])
-
-    def note_reused(self, tool_name: str, raw_args: Any) -> None:
-        """复用了上次结果（没有真正执行）：仍然算一次相同调用。"""
-        sig = self.signature(tool_name, raw_args)
-        info = self._counts.get(sig)
-        if info is None:
-            self._counts[sig] = {
-                "sig": sig, "count": 1, "excerpt": "", "blocks": 0, "mut_seq": self._mut_seq,
-            }
-        else:
-            info["count"] = int(info.get("count", 0)) + 1
-            info["mut_seq"] = self._mut_seq
-
     # ---------------------------------------------------------------- 执行
     def note_attempts(self, count: int) -> None:
-        """记录本步模型发起的工具调用数（含被拦截/复用的）。"""
+        """记录本步模型发起的工具调用数。"""
         if count > 0:
             self._total_attempts += int(count)
 
+    def begin_step(self) -> None:
+        """每步开始时重置"本步是否有新信息"标记（无进展按步统计，不按单次调用）。"""
+        self._step_new = False
+        self._step_calls = 0
+
     def note_executed(self, tool_name: str, raw_args: Any, ok: bool, result: Any) -> dict[str, Any]:
-        """登记一次真实执行：更新同调用计数、结果指纹与无进展连击。"""
-        sig = self.signature(tool_name, raw_args)
+        """登记一次真实执行：更新结果指纹；无进展连击由 after_step() 按步累计。"""
+        self._step_calls += 1
         digest = result_digest(result)
-        info = self._counts.get(sig)
-        if info is None:
-            info = {"sig": sig, "count": 0, "excerpt": "", "blocks": 0, "mut_seq": self._mut_seq}
-            self._counts[sig] = info
-        if info["mut_seq"] != self._mut_seq and info["count"]:
-            info["count"] = 0
-        info["mut_seq"] = self._mut_seq
-        if ok:
-            info["count"] = int(info.get("count", 0)) + 1
-            info["excerpt"] = _excerpt(result)
         new_info = digest not in self._seen_results
         if new_info:
+            self._step_new = True
             self._seen_results.add(digest)
-            self._no_progress = 0
-            self._nudged = False
             if ok:
                 excerpt = _excerpt(result)
                 if excerpt and excerpt not in self._excerpts:
                     self._excerpts.append(excerpt)
                     del self._excerpts[:-4]
-        else:
-            self._no_progress += 1
-        if ok and tool_name in _MUTATING_TOOLS:
-            self._mut_seq += 1
         return {"new_info": new_info, "streak": self._no_progress, "digest": digest}
 
     # ---------------------------------------------------------------- 预算 / 无进展
@@ -395,9 +314,20 @@ class SpinGuard:
         return time.monotonic() - self._started_at
 
     def after_step(self) -> dict[str, Any] | None:
-        """每步执行结束后检查无进展连击：返回 nudge（提醒）或 abort（收口）。"""
+        """每步执行结束后检查无进展连击：返回 nudge（提醒）或 abort（收口）。
+
+        无进展按"步"累计：同一步内执行多次相同内容只算一次，不按单次调用叠加。
+        """
         if not self.progress_steps:
             return None
+        if self._step_calls:
+            if self._step_new:
+                self._no_progress = 0
+                self._nudged = False
+            else:
+                self._no_progress += 1
+            self._step_new = False
+            self._step_calls = 0
         if self._no_progress >= self.progress_steps + self.abort_after:
             return {
                 "kind": "abort",

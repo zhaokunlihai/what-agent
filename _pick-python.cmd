@@ -9,6 +9,12 @@ rem   4) system python with all deps importable
 rem   5) py -3.12 with all deps importable
 set "PYTHON_EXE="
 
+rem 0) v69.1 full deployment package: bundled portable Python runtime
+if exist "%~dp0python\python.exe" (
+  set "PYTHON_EXE=%~dp0python\python.exe"
+  exit /b 0
+)
+
 if defined DSAGENT_PYTHON if exist "%DSAGENT_PYTHON%" goto use_env
 goto check_path_file
 

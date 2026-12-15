@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PROJECT = ROOT if (ROOT / "dsagent").is_dir() else ROOT / "deepseek_agent"
+PROJECT = ROOT if (ROOT / "what").is_dir() else ROOT
 
 PASS = 0
 FAIL = 0
@@ -37,7 +37,7 @@ def run(args: list[str], env: dict | None = None, stdin: str | None = None,
     if env:
         full_env.update(env)
     return subprocess.run(
-        [sys.executable, "-m", "dsagent", *args],
+        [sys.executable, "-m", "what", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -52,7 +52,7 @@ def run(args: list[str], env: dict | None = None, stdin: str | None = None,
 def main() -> int:
     print("\n== 1. 基础参数 ==")
     result = run(["--version"])
-    check("--version", result.returncode == 0 and "dsagent" in result.stdout.lower(),
+    check("--version", result.returncode == 0 and ("what" in result.stdout.lower() or "dsagent" in result.stdout.lower()),
           result.stdout.strip()[:60])
 
     result = run(["--help"])
@@ -111,3 +111,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

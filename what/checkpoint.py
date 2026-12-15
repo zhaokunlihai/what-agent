@@ -30,7 +30,7 @@ GOAL_EXCERPT_CHARS = 500
 #: 这些结束原因代表"任务没完成"，需要落盘存档（awaiting_user 除外：它在等用户回答）
 UNFINISHED_REASONS = frozenset({
     "max_steps", "unfinished", "turn_timeout", "tool_budget_exhausted",
-    "repeated_same_call", "stalled_no_progress", "todo_pending",
+    "stalled_no_progress", "todo_pending",
     "length_truncated", "stream_error", "cancelled", "error", "timeout",
 })
 
